@@ -354,9 +354,11 @@ class Bart(Module):
     num_chain_devices
         The number of devices to spread the chains across. Must be a divisor of
         `num_chains`. Each device will run a fraction of the chains. If 'auto'
-        (default) and running on cpu, the number of devices is picked
-        automatically based on the number of cores and the number of available
-        devices (all the virtual jax cpu devices, or the `devices` list if set).
+        (default), use as many of the available devices (all the devices of
+        the platform, or the `devices` list if set) as possible, leaving room
+        for `num_data_devices`. On cpu, where jax devices are virtual, the
+        number of cores is the limit, and a warning suggests creating more
+        devices if there are not enough.
     num_data_devices
         The number of devices to split datapoints across. Must be a divisor of
         `n`. This is useful only with very high `n`, about > 1000_000. `predict`
@@ -2030,27 +2032,28 @@ def _auto_num_chain_devices(
     num_devices: int,
     explicit_devices: bool,
 ) -> int | None:
-    """Pick `num_chain_devices` automatically for multi-chain cpu runs.
+    """Pick `num_chain_devices` automatically for multi-chain runs.
 
     `num_data_devices` reserves devices for the data axis, so the chain axis can
     only use a fraction of them; this keeps the ``chains x data`` mesh within the
     `num_devices` available devices.
     """
-    if num_chains is None or num_chains == 1 or platform != 'cpu':
+    if num_chains is None or num_chains == 1:
         return None
     data_devices = num_data_devices or 1
-    num_cores = cpu_count()
-    assert num_cores is not None, 'could not determine number of cpu cores'
 
-    # devices available for the chain axis after reserving for the data axis
-    core_budget = max(1, num_cores // data_devices)
-    num_shards = _largest_divisor_at_most(num_chains, core_budget)
+    # the mesh draws from `num_devices` devices, whether those are all the
+    # platform's devices or an explicit subset passed by the user
+    device_budget = max(1, num_devices // data_devices)
 
-    if num_shards > 1:
-        # the mesh draws from `num_devices` devices, whether those are all the
-        # platform's devices or an explicit subset passed by the user
-        device_budget = max(1, num_devices // data_devices)
-        if device_budget < num_shards:
+    if platform == 'cpu':
+        # cpu devices are virtual, so aim for one per core, and warn if jax is
+        # set up with fewer
+        num_cores = cpu_count()
+        assert num_cores is not None, 'could not determine number of cpu cores'
+        core_budget = max(1, num_cores // data_devices)
+        num_shards = _largest_divisor_at_most(num_chains, core_budget)
+        if num_shards > device_budget:
             new_num_shards = _largest_divisor_at_most(num_chains, device_budget)
             warn(
                 _auto_chain_devices_warning(
@@ -2064,6 +2067,9 @@ def _auto_num_chain_devices(
                 )
             )
             num_shards = new_num_shards
+    else:
+        # accelerators are physical, so use all of them
+        num_shards = _largest_divisor_at_most(num_chains, device_budget)
 
     return num_shards if num_shards > 1 else None
 

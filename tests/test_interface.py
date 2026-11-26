@@ -30,7 +30,12 @@ This is the main suite of tests.
 import math
 import pickle
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager, redirect_stderr
+from contextlib import (
+    AbstractContextManager,
+    contextmanager,
+    nullcontext,
+    redirect_stderr,
+)
 from dataclasses import dataclass, replace
 from functools import partial
 from gc import collect
@@ -78,6 +83,7 @@ from bartz import PredictKind, SparseConfig
 from bartz._interface import (
     DataFrame,
     Series,
+    _auto_num_chain_devices,
     _guarded_response_variance,
     any_nan,
     check_augment_depth,
@@ -3231,7 +3237,6 @@ def get_expect_sharded(kw: dict) -> bool:
             and num_chains is not None
             and num_chains > 1
             and get_device_count() > 1
-            and get_default_device().platform == 'cpu'
         )
     )
 
@@ -3549,11 +3554,10 @@ def test_auto_chains_fit_with_data_sharding(keys: split) -> None:
 
 def test_auto_chains_within_explicit_devices(bkw: BartKW) -> None:
     """Auto chain sharding stays within an explicitly passed device list."""
-    if get_default_device().platform != 'cpu':  # pragma: no cover
-        pytest.skip('Auto chain sharding only kicks in on cpu.')
+    on_cpu = get_default_device().platform == 'cpu'
     if get_device_count() < 2:
         pytest.skip('Need >1 device to hand `Bart` fewer than it would use.')
-    if (cpu_count() or 1) < 2:  # pragma: no cover
+    if on_cpu and (cpu_count() or 1) < 2:  # pragma: no cover
         pytest.skip('Auto chain sharding needs >1 core to want >1 device.')
     if bkw.num_chains is None or bkw.num_chains < 2:
         pytest.skip('Need >1 chain for chain sharding to kick in.')
@@ -3567,10 +3571,65 @@ def test_auto_chains_within_explicit_devices(bkw: BartKW) -> None:
         num_data_devices=None,
         devices=get_default_device(),
     )
-    with pytest.warns(UserWarning, match='passed in `devices`'):
+    # only on cpu more devices could be created, so only there it warns
+    ctx: AbstractContextManager = (
+        pytest.warns(UserWarning, match='passed in `devices`')
+        if on_cpu
+        else nullcontext()
+    )
+    with ctx:
         bart = Bart(**kw)
     mesh = bart._mcmc_state.config.mesh
     assert mesh is None or mesh.size == 1
+
+
+@pytest.mark.parametrize('explicit_devices', [False, True])
+@pytest.mark.parametrize(
+    ('platform', 'num_chains', 'num_data_devices', 'num_devices', 'expected', 'warns'),
+    [
+        # on gpu, use as many devices as possible, silently
+        ('gpu', None, None, 8, None, False),  # no chain axis
+        ('gpu', 1, None, 8, None, False),  # nothing to split
+        ('gpu', 4, None, 1, None, False),  # a single device
+        ('gpu', 4, None, 8, 4, False),  # more devices than chains
+        ('gpu', 4, None, 3, 2, False),  # largest divisor that fits
+        ('gpu', 6, None, 4, 3, False),
+        ('gpu', 7, None, 4, None, False),  # no divisor fits
+        ('gpu', 8, 2, 8, 4, False),  # the data axis reserves devices
+        ('gpu', 4, 4, 4, None, False),  # the data axis takes all the devices
+        # on cpu, aim for one device per core (8 cores), warn if there are fewer
+        ('cpu', None, None, 8, None, False),
+        ('cpu', 1, None, 8, None, False),
+        ('cpu', 4, None, 1, None, True),
+        ('cpu', 4, None, 16, 4, False),
+        ('cpu', 16, None, 16, 8, False),  # capped by the cores
+        ('cpu', 6, None, 4, 3, True),
+        ('cpu', 9, None, 8, 3, False),
+        ('cpu', 8, 2, 8, 4, False),
+        ('cpu', 8, 2, 4, 2, True),
+        ('cpu', 4, 8, 8, None, False),  # the data axis takes all the cores
+    ],
+)
+def test_auto_num_chain_devices(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    num_chains: int | None,
+    num_data_devices: int | None,
+    num_devices: int,
+    expected: int | None,
+    warns: bool,
+    explicit_devices: bool,
+) -> None:
+    """Check the automatic choice of the number of chain devices."""
+    monkeypatch.setattr('bartz._interface.cpu_count', lambda: 8)
+    with catch_warnings(record=True) as caught:
+        simplefilter('always')
+        out = _auto_num_chain_devices(
+            platform, num_chains, num_data_devices, num_devices, explicit_devices
+        )
+    assert out == expected
+    assert bool(caught) == warns
 
 
 def test_num_trees(bkw: BartKW, subtests: SubTests) -> None:

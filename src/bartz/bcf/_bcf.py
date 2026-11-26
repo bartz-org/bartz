@@ -24,15 +24,17 @@
 
 """Bayesian Causal Forests (BCF) interface."""
 
+from collections.abc import Mapping
 from operator import attrgetter
 from os import PathLike
+from types import MappingProxyType
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 import jax.numpy as jnp
 from equinox import Module, error_if, field
 from jax import lax, random
 from jax.scipy.special import ndtr
-from jaxtyping import Array, Bool, Float32, Key, Real, Shaped, UInt
+from jaxtyping import Array, Bool, Float, Float32, Key, Real, Shaped, UInt
 
 from bartz._interface import (
     ArrayLike,
@@ -55,7 +57,7 @@ from bartz._interface import (
 )
 from bartz._jaxext import forbid_x64, is_key, jit, jit_active, split
 from bartz.bcf._state import BCFState, init_bcf
-from bartz.bcf._step import bcf_step
+from bartz.bcf._step import step_bcf
 from bartz.bcf._trace import BCFBurninTrace, BCFMainTrace
 from bartz.mcmcloop import MainTrace
 from bartz.mcmcloop._trace import Trace
@@ -63,7 +65,7 @@ from bartz.mcmcstep import OutcomeType, Wishart, make_p_nonterminal
 from bartz.mcmcstep._axes import get_has_chains
 from bartz.npz import serializable
 from bartz.npz._npz import check_class, load_npz, save_npz
-from bartz.prepcovars import UniqueQuantileBinner
+from bartz.prepcovars import Binner, BinnerFactory, UniqueQuantileBinner
 
 
 def process_bcf_predictor_input(
@@ -123,6 +125,23 @@ def make_sum_trees_prior_cov_inv(
         return Wishart(nu=2 * shape, rate=2 * scale, value=value)
     else:
         return Wishart(nu=None, rate=None, value=value)
+
+
+def apply_varprob(
+    varprob: Float[ArrayLike, ' p'] | None, max_split: UInt[Array, ' p'], name: str
+) -> tuple[UInt[Array, ' p'], Float32[Array, ' p'] | None]:
+    """Block the predictors with zero `varprob` and convert it to `log_s`."""
+    if varprob is None:
+        return max_split, None
+    varprob = jnp.asarray(varprob, jnp.float32)
+    if varprob.shape != max_split.shape:
+        msg = f'`{name}` must have shape {max_split.shape}, got {varprob.shape}'
+        raise ValueError(msg)
+    valid = jnp.all(varprob >= 0) & jnp.any(varprob > 0)
+    varprob = error_if(varprob, ~valid, f'`{name}` must be >= 0, with at least one > 0')
+    blocked = varprob == 0
+    log_s = jnp.log(jnp.where(blocked, 1.0, varprob))
+    return jnp.where(blocked, 0, max_split), log_s
 
 
 class BCFPrediction(TypedDict):
@@ -300,6 +319,8 @@ class bcf(Module):
         ``num_chains * ndpost``.
     nskip
         The number of initial MCMC samples to discard as burn-in, per chain.
+    keepevery
+        The thinning factor for the MCMC samples, after burn-in.
     num_chains
         The number of independent MCMC chains. `None` for a single chain
         without an explicit chain axis, which is equivalent to 1.
@@ -326,6 +347,20 @@ class bcf(Module):
     maxdepth_tau
         The maximum depth of the trees in the prognostic/treatment effect
         forest, with the root at depth 0.
+    base_mu
+    power_mu
+    base_tau
+    power_tau
+        Parameters of the prior on tree node generation in the
+        prognostic/treatment effect forest. The probability that a node at
+        depth `d` (0-based) is non-terminal is ``base / (1 + d) ** power``.
+    varprob_mu
+    varprob_tau
+        The probability distribution over the predictors for choosing one to
+        split on in the prognostic/treatment effect forest. It does not need
+        to be normalized; zero excludes a predictor from the forest. With
+        `pihat_train`, the last entry is the one of the propensity score. If
+        not specified, use a uniform distribution.
     tau_0_prior_var
         Prior variance for global intercept tau_0.
     sample_intercept
@@ -357,8 +392,17 @@ class bcf(Module):
         Either 'continuous' or 'binary' (probit link).
     delta_max
         Maximum plausible treatment effect on the probability scale for binary probit models.
+    binner
+        A callable that, given the training predictors and a random key,
+        returns a `~bartz.prepcovars.Binner` instance, see `bartz.Bart`.
+    printevery
+        The number of iterations between each progress report, `None` to
+        disable reporting.
     seed
         The seed for the random number generator.
+    init_kw
+        Additional arguments passed to `init_bcf`, overriding the ones computed
+        from the other parameters.
 
     Raises
     ------
@@ -377,7 +421,7 @@ class bcf(Module):
     # `_mcmc_state` and `_burnin_trace` are `None` in models loaded from
     # prediction-only archives
     _mcmc_state: BCFState | None
-    _binner: UniqueQuantileBinner
+    _binner: Binner
     _main_trace: BCFMainTrace
     _burnin_trace: BCFBurninTrace | None
     # WORKAROUND(jax<0.9.1): use `jax.tree.static` instead of `field(static=True)`
@@ -407,31 +451,41 @@ class bcf(Module):
         num_trees_tau: int = 100,
         ndpost: int = 1000,
         nskip: int = 100,
+        keepevery: int = 1,
         num_chains: int | None = None,
-        k_mu: float = 2.0,
-        k_tau: float = 10.0,
-        sigma_df: float = 3.0,
-        sigma_scale: float | Literal['auto'] = 'auto',
-        sigma_init: float | Literal['auto'] = 'auto',
+        k_mu: FloatLike = 2.0,
+        k_tau: FloatLike = 10.0,
+        sigma_df: FloatLike = 3.0,
+        sigma_scale: FloatLike | Literal['auto'] = 'auto',
+        sigma_init: FloatLike | Literal['auto'] = 'auto',
         leaf_prior_cov_inv_mu: FloatLike | None = None,
         leaf_prior_cov_inv_tau: FloatLike | None = None,
         min_points_per_leaf_mu: int = 5,
         min_points_per_leaf_tau: int = 5,
         maxdepth_mu: int = 5,
         maxdepth_tau: int = 5,
-        tau_0_prior_var: float | None = None,
+        base_mu: FloatLike = 0.95,
+        power_mu: FloatLike = 2.0,
+        base_tau: FloatLike = 0.25,
+        power_tau: FloatLike = 3.0,
+        varprob_mu: Float[ArrayLike, ' p_or_p_plus_1'] | None = None,
+        varprob_tau: Float[ArrayLike, ' p_or_p_plus_1'] | None = None,
+        tau_0_prior_var: FloatLike | None = None,
         sample_intercept: bool = True,
         adaptive_coding: bool = False,
         sample_sigma2_leaf_mu: bool = True,
-        sigma2_leaf_shape_mu: float = 3.0,
+        sigma2_leaf_shape_mu: FloatLike = 3.0,
         sigma2_leaf_scale_mu: FloatLike | None = None,
         sample_sigma2_leaf_tau: bool = False,
-        sigma2_leaf_shape_tau: float = 3.0,
+        sigma2_leaf_shape_tau: FloatLike = 3.0,
         sigma2_leaf_scale_tau: FloatLike | None = None,
         standardize: bool = True,
         outcome_type: Literal['continuous', 'binary'] = 'continuous',
-        delta_max: float = 0.9,
+        delta_max: FloatLike = 0.9,
+        binner: BinnerFactory = UniqueQuantileBinner,
+        printevery: int | None = 100,
         seed: int | Key[Array, ''] = 0,
+        init_kw: Mapping[str, Any] = MappingProxyType({}),
     ) -> None:
 
         # 1. Pre-process the data (convert to arrays and transpose X to (p, n))
@@ -537,8 +591,8 @@ class bcf(Module):
             error_scale=None,
         )
 
-        p_nonterminal_mu = make_p_nonterminal(d=maxdepth_mu, alpha=0.95, beta=2.0)
-        p_nonterminal_tau = make_p_nonterminal(d=maxdepth_tau, alpha=0.25, beta=3.0)
+        p_nonterminal_mu = make_p_nonterminal(maxdepth_mu, base_mu, power_mu)
+        p_nonterminal_tau = make_p_nonterminal(maxdepth_tau, base_tau, power_tau)
 
         if outcome_type == 'binary':
             var_y = 1.0
@@ -558,11 +612,15 @@ class bcf(Module):
         rng = seed if is_key(seed) else random.key(seed)
         keys = split(rng)
 
-        binner = UniqueQuantileBinner(x_train, key=keys.pop())
-        x_train_binned = binner.bin(x_train)
+        binner_obj = binner(x_train, key=keys.pop())
+        x_train_binned = binner_obj.bin(x_train)
         # copies because `init_bcf` may donate them
-        max_split_mu = jnp.copy(binner.max_split)
-        max_split_tau = jnp.copy(binner.max_split)
+        max_split_mu, log_s_mu = apply_varprob(
+            varprob_mu, jnp.copy(binner_obj.max_split), 'varprob_mu'
+        )
+        max_split_tau, log_s_tau = apply_varprob(
+            varprob_tau, jnp.copy(binner_obj.max_split), 'varprob_tau'
+        )
 
         # pihat is the last predictor
         if self._has_pihat:
@@ -572,7 +630,7 @@ class bcf(Module):
                 max_split_tau = max_split_tau.at[-1].set(0)
 
         # 4. Initialize BCFState
-        initial_state = init_bcf(
+        init_bcf_kw: dict = dict(
             X_unified=x_train_binned,
             trt=z_train,
             y=y_train_internal,
@@ -601,12 +659,15 @@ class bcf(Module):
             # ignore all predictors without splits, like `Bart(..., rm_const=True)`
             filter_splitless_vars_mu=jnp.sum(max_split_mu == 0).item(),
             filter_splitless_vars_tau=jnp.sum(max_split_tau == 0).item(),
+            log_s_mu=log_s_mu,
+            log_s_tau=log_s_tau,
             tau_0_prior_var=tau_0_prior_var,
             sample_intercept=sample_intercept,
             adaptive_coding=adaptive_coding,
             error_cov_inv=error_cov_inv,
             num_chains=num_chains,
         )
+        initial_state = init_bcf(**dict(init_bcf_kw, **init_kw))
 
         # 5. Run the MCMC loop
         # WORKAROUND(python<3.12): once `run_mcmc` is generic over the state
@@ -616,20 +677,20 @@ class bcf(Module):
             mcmc_state=initial_state,
             n_save=ndpost,
             n_burn=nskip,
-            n_skip=1,
-            printevery=100,
+            n_skip=keepevery,
+            printevery=printevery,
             pbar=True,
             key=keys.pop(),
             precompute_predict_train=False,
             run_mcmc_kw=dict(
-                step=bcf_step,
+                step=step_bcf,
                 burnin_trace_type=BCFBurninTrace,
                 main_trace_type=BCFMainTrace,
             ),
             check_platform=None,
         )
         self._mcmc_state = cast(BCFState, result.final_state)
-        self._binner = binner
+        self._binner = binner_obj
         self._main_trace = cast(BCFMainTrace, result.main_trace)
         self._burnin_trace = cast(BCFBurninTrace, result.burnin_trace)
 

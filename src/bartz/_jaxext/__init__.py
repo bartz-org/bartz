@@ -36,6 +36,7 @@ from bartz._jaxext._jaxext import (
     equal_shards,
     float32_matmuls,
     forbid_x64,
+    get_available_cpu_count,
     get_cpu_thread_count,
     get_default_device,
     get_default_devices,

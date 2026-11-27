@@ -29,6 +29,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
 from itertools import product
+from pathlib import Path
 from typing import Literal
 from warnings import catch_warnings, simplefilter
 
@@ -71,6 +72,7 @@ from bartz._jaxext import (
     dynamic_update_slice_in_dim,
     equal_shards,
     forbid_x64,
+    get_available_cpu_count,
     get_cpu_thread_count,
     get_default_devices,
     get_device_count,
@@ -86,6 +88,7 @@ from bartz._jaxext import (
     variable_length_update,
     vmap_max,
 )
+from bartz._jaxext._jaxext import get_cgroup_cpu_quota
 from bartz._jaxext._linalg import cholesky_unrolled, solve_triangular_unrolled
 from bartz._jaxext.random import categorical, loggamma, poisson
 from bartz._jaxext.random._poisson import NUM_TERMS, poisson_from_normal
@@ -1183,6 +1186,54 @@ def test_get_cpu_thread_count_without_cpu(monkeypatch: pytest.MonkeyPatch) -> No
     """There is no count if jax has no cpu backend."""
     monkeypatch.setattr('bartz._jaxext._jaxext.backends', dict)
     assert get_cpu_thread_count() is None
+
+
+@pytest.mark.parametrize(
+    ('files', 'quota'),
+    [
+        ({}, None),  # no cgroup cpu controller
+        ({'cpu.max': '1728000 100000\n'}, 17.28),
+        ({'cpu.max': 'max 100000\n'}, None),
+        (
+            {'cpu/cpu.cfs_quota_us': '250000\n', 'cpu/cpu.cfs_period_us': '100000\n'},
+            2.5,
+        ),
+        ({'cpu/cpu.cfs_quota_us': '-1\n', 'cpu/cpu.cfs_period_us': '100000\n'}, None),
+        # v2 takes precedence over v1
+        (
+            {
+                'cpu.max': '100000 100000\n',
+                'cpu/cpu.cfs_quota_us': '250000\n',
+                'cpu/cpu.cfs_period_us': '100000\n',
+            },
+            1.0,
+        ),
+    ],
+)
+def test_get_cgroup_cpu_quota(
+    tmp_path: Path, files: dict[str, str], quota: float | None
+) -> None:
+    """Check reading the cpu quota from cgroup v2 and v1 files."""
+    for name, content in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(content)
+    assert get_cgroup_cpu_quota(tmp_path) == quota
+
+
+@pytest.mark.parametrize(
+    ('quota', 'count'), [(None, 8), (100.0, 8), (2.5, 3), (2.0, 2), (0.3, 1)]
+)
+def test_get_available_cpu_count(
+    monkeypatch: pytest.MonkeyPatch, quota: float | None, count: int
+) -> None:
+    """Check the cgroup quota, rounded up, caps the cpus in the affinity mask."""
+    monkeypatch.setattr('os.process_cpu_count', lambda: 8, raising=False)
+    monkeypatch.setattr(
+        'os.sched_getaffinity', lambda _pid: set(range(8)), raising=False
+    )
+    monkeypatch.setattr('bartz._jaxext._jaxext.get_cgroup_cpu_quota', lambda: quota)
+    assert get_available_cpu_count() == count
 
 
 def count_up_to_vmap_max(n: Int32[Array, '']) -> Int32[Array, '']:

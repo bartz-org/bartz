@@ -41,7 +41,6 @@ from functools import partial
 from gc import collect
 from inspect import signature
 from io import StringIO
-from os import cpu_count
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from warnings import catch_warnings, simplefilter
@@ -89,6 +88,7 @@ from bartz._interface import (
     check_augment_depth,
 )
 from bartz._jaxext import (
+    get_available_cpu_count,
     get_default_device,
     get_default_devices,
     get_device_count,
@@ -3557,7 +3557,7 @@ def test_auto_chains_within_explicit_devices(bkw: BartKW) -> None:
     on_cpu = get_default_device().platform == 'cpu'
     if get_device_count() < 2:
         pytest.skip('Need >1 device to hand `Bart` fewer than it would use.')
-    if on_cpu and (cpu_count() or 1) < 2:  # pragma: no cover
+    if on_cpu and get_available_cpu_count() < 2:  # pragma: no cover
         pytest.skip('Auto chain sharding needs >1 core to want >1 device.')
     if bkw.num_chains is None or bkw.num_chains < 2:
         pytest.skip('Need >1 chain for chain sharding to kick in.')
@@ -3622,7 +3622,7 @@ def test_auto_num_chain_devices(
     explicit_devices: bool,
 ) -> None:
     """Check the automatic choice of the number of chain devices."""
-    monkeypatch.setattr('bartz._interface.cpu_count', lambda: 8)
+    monkeypatch.setattr('bartz._interface.get_available_cpu_count', lambda: 8)
     with catch_warnings(record=True) as caught:
         simplefilter('always')
         out = _auto_num_chain_devices(

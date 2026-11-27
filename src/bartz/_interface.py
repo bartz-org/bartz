@@ -29,7 +29,7 @@ from collections.abc import Collection, Hashable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
 from functools import cached_property
-from os import PathLike, cpu_count
+from os import PathLike
 from pathlib import Path
 
 # WORKAROUND(python<3.15): use frozendict instead of MappingProxyType
@@ -51,6 +51,7 @@ from numpy import ndarray
 from bartz._jaxext import (
     equal_shards,
     forbid_x64,
+    get_available_cpu_count,
     is_key,
     jit,
     jit_active,
@@ -357,8 +358,8 @@ class Bart(Module):
         (default), use as many of the available devices (all the devices of
         the platform, or the `devices` list if set) as possible, leaving room
         for `num_data_devices`. On cpu, where jax devices are virtual, the
-        number of cores is the limit, and a warning suggests creating more
-        devices if there are not enough.
+        number of available cores is the limit, and a warning suggests
+        creating more devices if there are not enough.
     num_data_devices
         The number of devices to split datapoints across. Must be a divisor of
         `n`. This is useful only with very high `n`, about > 1000_000. `predict`
@@ -2049,9 +2050,7 @@ def _auto_num_chain_devices(
     if platform == 'cpu':
         # cpu devices are virtual, so aim for one per core, and warn if jax is
         # set up with fewer
-        num_cores = cpu_count()
-        assert num_cores is not None, 'could not determine number of cpu cores'
-        core_budget = max(1, num_cores // data_devices)
+        core_budget = max(1, get_available_cpu_count() // data_devices)
         num_shards = _largest_divisor_at_most(num_chains, core_budget)
         if num_shards > device_budget:
             new_num_shards = _largest_divisor_at_most(num_chains, device_budget)

@@ -290,13 +290,12 @@ class bcf(Module):
     pihat_test
         The test propensity scores. Must be passed together with `pihat_train`.
     include_pihat_in_mu
-        Whether to include propensity scores in the prognostic forest.
     include_pihat_in_tau
-        Whether to include propensity scores in the treatment effect forest.
+        Whether to include the propensity scores in the prognostic/treatment
+        effect forest.
     num_trees_mu
-        The number of trees used for the prognostic forest `mu`.
     num_trees_tau
-        The number of trees used for the treatment effect forest `tau`.
+        The number of trees in the prognostic/treatment effect forest.
     ndpost
         The number of MCMC samples to save, after burn-in, per chain. The
         posterior samples of all chains are concatenated, for a total of
@@ -309,9 +308,8 @@ class bcf(Module):
         The number of independent MCMC chains. `None` for a single chain
         without an explicit chain axis, which is equivalent to 1.
     k_mu
-        Prior parameter k for prognostic forest.
     k_tau
-        Prior parameter k for treatment forest.
+        Prior parameter k of the prognostic/treatment effect forest.
     sigma_df
         Prior degrees of freedom for error variance.
     sigma_scale
@@ -319,14 +317,12 @@ class bcf(Module):
     sigma_init
         Initial value of the error standard deviation.
     leaf_prior_cov_inv_mu
-        Custom leaf prior precision for the prognostic forest.
     leaf_prior_cov_inv_tau
-        Custom leaf prior precision for the treatment effect forest.
+        Custom leaf prior precision of the prognostic/treatment effect forest.
     min_points_per_leaf_mu
-        Minimum data points per leaf for prognostic forest.
     min_points_per_leaf_tau
-        Minimum data points per leaf for treatment forest, counting untreated
-        units too.
+        The minimum number of data points per leaf in the prognostic/treatment
+        effect forest. Both forests count all units, untreated ones included.
     maxdepth_mu
     maxdepth_tau
         The maximum depth of the trees in the prognostic/treatment effect
@@ -355,17 +351,15 @@ class bcf(Module):
         priors are independent N(0, 1/2), truncated to ``|b| >= 0.01`` for
         numerical accuracy.
     sample_sigma2_leaf_mu
-        Whether to sample the leaf parameter variance for the prognostic forest.
-    sigma2_leaf_shape_mu
-        The shape parameter for the Inverse-Gamma prior on the prognostic forest leaf variance.
-    sigma2_leaf_scale_mu
-        The scale parameter for the Inverse-Gamma prior on the prognostic forest leaf variance.
     sample_sigma2_leaf_tau
-        Whether to sample the leaf parameter variance for the treatment effect forest.
+        Whether to sample the leaf variance of the prognostic/treatment effect
+        forest.
+    sigma2_leaf_shape_mu
     sigma2_leaf_shape_tau
-        The shape parameter for the Inverse-Gamma prior on the treatment effect forest leaf variance.
+    sigma2_leaf_scale_mu
     sigma2_leaf_scale_tau
-        The scale parameter for the Inverse-Gamma prior on the treatment effect forest leaf variance.
+        The shape and scale of the inverse gamma prior on the leaf variance of
+        the prognostic/treatment effect forest.
     standardize
         Whether to standardize `y_train` internally, ignored for binary
         outcomes. If `False`, the hyperparameters with units (`sigma_scale`,
@@ -458,10 +452,10 @@ class bcf(Module):
         sample_intercept: bool = True,
         adaptive_coding: bool = False,
         sample_sigma2_leaf_mu: bool = True,
-        sigma2_leaf_shape_mu: FloatLike = 3.0,
-        sigma2_leaf_scale_mu: FloatLike | None = None,
         sample_sigma2_leaf_tau: bool = False,
+        sigma2_leaf_shape_mu: FloatLike = 3.0,
         sigma2_leaf_shape_tau: FloatLike = 3.0,
+        sigma2_leaf_scale_mu: FloatLike | None = None,
         sigma2_leaf_scale_tau: FloatLike | None = None,
         standardize: bool = True,
         outcome_type: Literal['continuous', 'binary'] = 'continuous',

@@ -309,6 +309,71 @@ class Covariates(NamedTuple):
     num_original: int
     """Number of original covariates."""
 
+    preprocessor: Preprocessor | None
+    """The preprocessor fitted on the dataframe, `None` for an array."""
+
+
+def fit_covariates(
+    X_train: Real[ArrayLike, 'n p'] | DataFrame,
+    variable_weights: Float[ArrayLike, ' p'] | None,
+) -> Covariates:
+    """Convert the training covariates to an array, fitting a preprocessor on dataframes."""
+    df_train = to_narwhals(X_train)
+    if df_train is None:
+        X_train_arr = check_X(X_train, name='X_train')
+        _, p = X_train_arr.shape
+        return Covariates(
+            X=X_train_arr,
+            variable_weights=check_variable_weights(variable_weights, p),
+            columns=None,
+            original_var_indices=range(p),
+            num_original=p,
+            preprocessor=None,
+        )
+    else:
+        # The preprocessor decides the default weights: uniform over the
+        # *original* columns split across each one-hot expansion (so every
+        # original variable keeps an equal splitting budget), or `None` when
+        # nothing expands (deferring to bartz's native uniform fast-path).
+        preprocessor = Preprocessor()
+        weights_np = preprocessor.fit(df_train, variable_weights=variable_weights)
+        X_train_np = preprocessor.transform(df_train)
+        if X_train_np.shape[1] == 0:
+            msg = 'X_train has no usable columns after preprocessing'
+            raise ValueError(msg)
+        columns = tuple(str(c) for c in df_train.columns)
+        return Covariates(
+            X=jnp.asarray(X_train_np),
+            variable_weights=None if weights_np is None else jnp.asarray(weights_np),
+            columns=columns,
+            original_var_indices=preprocessor.original_var_indices,
+            num_original=len(columns),
+            preprocessor=preprocessor,
+        )
+
+
+def prepare_x(
+    X: Real[ArrayLike, 'm p'] | DataFrame,
+    preprocessor: Preprocessor | None,
+    *,
+    name: str = 'X',
+) -> Real[Array, 'm p']:
+    """Convert covariates to a 2-D jax array, replaying the fitted preprocessor if any."""
+    if preprocessor is None:
+        return check_X(X, name=name)
+    else:
+        df = to_narwhals(X)
+        if df is None:
+            msg = (
+                'this model was fit on a DataFrame, so prediction covariates must'
+                ' also be a DataFrame with the same columns; got a'
+                ' non-DataFrame. Passing a raw array would bypass the fitted'
+                ' preprocessing (e.g. one-hot encoding) and silently misalign the'
+                ' features.'
+            )
+            raise TypeError(msg)
+        return jnp.asarray(preprocessor.transform(df))
+
 
 class BaseModel:
     """Common implementation of `BARTModel` and `BCFModel`."""
@@ -395,69 +460,10 @@ class BaseModel:
         """Return whether `sample` has been called."""
         return self.sampled
 
-    def _fit_covariates(
-        self,
-        X_train: Real[ArrayLike, 'n p'] | DataFrame,
-        variable_weights: Float[ArrayLike, ' p'] | None,
-    ) -> Covariates:
-        """Convert the training covariates to an array, fitting the DataFrame preprocessor if any."""
-        df_train = to_narwhals(X_train)
-        if df_train is None:
-            self._preprocessor = None
-            X_train_arr = check_X(X_train, name='X_train')
-            _, p = X_train_arr.shape
-            return Covariates(
-                X=X_train_arr,
-                variable_weights=check_variable_weights(variable_weights, p),
-                columns=None,
-                original_var_indices=range(p),
-                num_original=p,
-            )
-        else:
-            # The preprocessor decides the default weights: uniform over the
-            # *original* columns split across each one-hot expansion (so every
-            # original variable keeps an equal splitting budget), or `None` when
-            # nothing expands (deferring to bartz's native uniform fast-path).
-            self._preprocessor = Preprocessor()
-            weights_np = self._preprocessor.fit(
-                df_train, variable_weights=variable_weights
-            )
-            X_train_np = self._preprocessor.transform(df_train)
-            if X_train_np.shape[1] == 0:
-                msg = 'X_train has no usable columns after preprocessing'
-                raise ValueError(msg)
-            columns = tuple(str(c) for c in df_train.columns)
-            return Covariates(
-                X=jnp.asarray(X_train_np),
-                variable_weights=None
-                if weights_np is None
-                else jnp.asarray(weights_np),
-                columns=columns,
-                original_var_indices=self._preprocessor.original_var_indices,
-                num_original=len(columns),
-            )
-
-    def _prepare_x(
-        self, X: Real[ArrayLike, 'm p'] | DataFrame, *, name: str = 'X'
-    ) -> Real[Array, 'm p']:
-        """Convert covariates to a 2-D jax array, replaying the fitted preprocessor if any."""
-        if self._preprocessor is None:
-            return check_X(X, name=name)
-        df = to_narwhals(X)
-        if df is None:
-            msg = (
-                'this model was fit on a DataFrame, so prediction covariates must'
-                ' also be a DataFrame with the same columns; got a'
-                ' non-DataFrame. Passing a raw array would bypass the fitted'
-                ' preprocessing (e.g. one-hot encoding) and silently misalign the'
-                ' features.'
-            )
-            raise TypeError(msg)
-        return jnp.asarray(self._preprocessor.transform(df))
-
     def _store_settings(
         self,
         *,
+        preprocessor: Preprocessor | None,
         ppd_key: Key[Array, ''],
         outcome_model: OutcomeModel,
         num_burnin: int,
@@ -472,6 +478,7 @@ class BaseModel:
         standardize: bool,
     ) -> None:
         """Populate the public attributes common to all models, but the predictions."""
+        self._preprocessor = preprocessor
         self._ppd_key = ppd_key
         self._ppd_count = 0
         self.sampled = True
@@ -704,10 +711,15 @@ class BARTModel(BaseModel):
 
         is_probit = gp.outcome_model.outcome == 'binary'
 
-        cov = self._fit_covariates(X_train, gp.variable_weights)
+        cov = fit_covariates(X_train, gp.variable_weights)
         variable_weights = select_covariates(cov, mfp.keep_vars, mfp.drop_vars)
         y = _coerce_response(y_train, name='y_train')
         check_rows(cov.X, y, 'y_train')
+        x_test = (
+            None
+            if X_test is None
+            else prepare_x(X_test, cov.preprocessor, name='X_test')
+        )
         sample_sigma2_global = gp.sample_sigma2_global and not is_probit
 
         y_bar, y_std, y_for_bartz = standardize_y(y, is_probit, gp.standardize)
@@ -822,6 +834,7 @@ class BARTModel(BaseModel):
         self._bart = Bart(**kwargs)
         n_train, num_covariates = cov.X.shape
         self._store_settings(
+            preprocessor=cov.preprocessor,
             ppd_key=keys.pop(),
             outcome_model=gp.outcome_model,
             num_burnin=num_burnin,
@@ -838,7 +851,7 @@ class BARTModel(BaseModel):
         self._store_outputs(
             num_covariates=num_covariates,
             sample_sigma2_leaf=mfp.sample_sigma2_leaf,
-            X_test=X_test,
+            x_test=x_test,
         )
 
     def _store_outputs(
@@ -846,7 +859,7 @@ class BARTModel(BaseModel):
         *,
         num_covariates: int,
         sample_sigma2_leaf: bool,
-        X_test: Real[ArrayLike, 'm p'] | DataFrame | None,
+        x_test: Real[Array, 'm p'] | None,
     ) -> None:
         """Populate the public attributes specific to `BARTModel`."""
         self.num_covariates = num_covariates
@@ -855,15 +868,13 @@ class BARTModel(BaseModel):
 
         # cached outputs in stochtree's (n, num_samples) layout, original scale
         self.y_hat_train = self._predict_y_hat_internal('train')
-        if X_test is not None:
-            self.y_hat_test = self._predict_y_hat_internal(
-                self._prepare_x(X_test, name='X_test').T
-            )
+        if x_test is not None:
+            self.y_hat_test = self._predict_y_hat_internal(x_test.T)
             self.n_test, _ = self.y_hat_test.shape
         else:
             self.y_hat_test = None
             self.n_test = 0
-        self.has_test = X_test is not None
+        self.has_test = x_test is not None
 
         if self.sample_sigma2_global:
             sigma = self._bart.get_error_sdev()
@@ -961,7 +972,7 @@ class BARTModel(BaseModel):
         terms_tuple = check_predict_args(
             type, scale, terms, self.probit_outcome_model, (*BART_TERMS, 'all')
         )
-        pred = self._predict_y_hat_internal(self._prepare_x(X).T)
+        pred = self._predict_y_hat_internal(prepare_x(X, self._preprocessor).T)
         pred = transform_prediction(pred, scale, type)
         keys = requested_terms(terms_tuple, BART_TERMS)
         return pack_terms(dict.fromkeys(keys, pred))
@@ -1115,7 +1126,7 @@ class BARTModel(BaseModel):
         """
         if not self.sampled:
             raise NotSampledError(not_sampled_msg(self))
-        eta = self._predict_y_hat_internal(self._prepare_x(X).T)
+        eta = self._predict_y_hat_internal(prepare_x(X, self._preprocessor).T)
         return self._draw_outcomes(eta, num_draws_per_sample)
 
     def has_term(self, term: Literal['mean_forest', 'y_hat', 'all']) -> bool:

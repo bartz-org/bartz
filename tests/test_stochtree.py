@@ -395,6 +395,39 @@ def test_not_sampled_error(continuous_data: _Data) -> None:
             call()
 
 
+def test_failed_sample_keeps_model(continuous_data: _Data, keys: split) -> None:
+    """A `sample` call that raises leaves the model as it was."""
+    data = continuous_data
+    df_train = pd.DataFrame(np.asarray(data.X_train)).add_prefix('x')
+
+    m = bst.BARTModel()
+    with pytest.raises(TypeError, match='must also be a DataFrame'):
+        m.sample(
+            X_train=df_train,
+            y_train=data.y_train,
+            X_test=data.X_test,
+            general_params={'random_seed': keys.pop()},
+            **_SAMPLE_KW,
+        )
+    assert not m.is_sampled()
+
+    m.sample(
+        X_train=data.X_train,
+        y_train=data.y_train,
+        general_params={'random_seed': keys.pop()},
+        **_SAMPLE_KW,
+    )
+    pred = m.predict(data.X_test, terms='y_hat')
+    with pytest.raises(ValueError, match='length mismatch'):
+        m.sample(
+            X_train=df_train,
+            y_train=data.y_train[:-1],
+            general_params={'random_seed': keys.pop()},
+            **_SAMPLE_KW,
+        )
+    assert_array_equal(m.predict(data.X_test, terms='y_hat'), pred)
+
+
 def test_missing_num_gfr_raises(continuous_data: _Data, keys: split) -> None:
     """`num_gfr` is keyword-only with no default; omitting it is a TypeError."""
     data = continuous_data
@@ -2553,6 +2586,41 @@ def test_bcf_dataframe(keys: split) -> None:
     assert pred.shape == (N_TEST, NUM_MCMC)
     with pytest.raises(TypeError, match='must also be a DataFrame'):
         m.predict(data.X_test, data.Z_test, data.pihat_test)
+
+
+def test_bcf_failed_sample_keeps_model(bcf_data: _BCFData, keys: split) -> None:
+    """A `sample` call that raises leaves the model as it was."""
+    data = bcf_data
+    df_train = pd.DataFrame(data.X_train).add_prefix('x')
+
+    m = bst.BCFModel()
+    with pytest.raises(TypeError, match='must also be a DataFrame'):
+        m.sample(
+            df_train,
+            data.Z_train,
+            data.y_train,
+            data.pihat_train,
+            X_test=data.X_test,
+            Z_test=data.Z_test,
+            propensity_test=data.pihat_test,
+            general_params={'random_seed': keys.pop()},
+            **_SAMPLE_KW,
+        )
+    assert not m.is_sampled()
+
+    m = _sample_bcf(data, keys.pop(), test=False)
+    test_args = data.X_test, data.Z_test, data.pihat_test
+    pred = m.predict(*test_args, terms='y_hat')
+    with pytest.raises(NotImplementedError, match='binary treatment'):
+        m.sample(
+            df_train,
+            data.pihat_train,
+            data.y_train,
+            data.pihat_train,
+            general_params={'random_seed': keys.pop()},
+            **_SAMPLE_KW,
+        )
+    assert_array_equal(m.predict(*test_args, terms='y_hat'), pred)
 
 
 def test_bcf_x64(bcf_data: _BCFData) -> None:

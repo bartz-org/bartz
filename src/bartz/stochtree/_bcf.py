@@ -44,7 +44,7 @@ from bartz.bcf import bcf
 from bartz.bcf._bcf import fold_chains
 from bartz.mcmcstep._state import ArrayLike, FloatLike
 from bartz.prepcovars import RangeEvenBinner
-from bartz.stochtree._preprocess import DataFrame
+from bartz.stochtree._preprocess import DataFrame, Preprocessor
 from bartz.stochtree._stochtree import (
     BaseForestParams,
     BaseGeneralParams,
@@ -57,12 +57,14 @@ from bartz.stochtree._stochtree import (
     check_level,
     check_predict_args,
     check_rows,
+    fit_covariates,
     fixed_error_init_kw,
     get_leaf_scale_samples,
     join_terms,
     not_sampled_msg,
     pack_terms,
     prediction_interval,
+    prepare_x,
     quantile_lines,
     random_keys,
     requested_terms,
@@ -400,7 +402,7 @@ class BCFModel(BaseModel):
         is_probit = gp.outcome_model.outcome == 'binary'
         use_propensity = gp.propensity_covariate != 'none'
 
-        cov = self._fit_covariates(X_train, gp.variable_weights)
+        cov = fit_covariates(X_train, gp.variable_weights)
         y = _coerce_response(y_train, name='y_train')
         check_rows(cov.X, y, 'y_train')
         Z, binary_treatment = check_treatment(Z_train, cov.X)
@@ -408,12 +410,13 @@ class BCFModel(BaseModel):
         if X_test is None:
             test = None
         else:
-            test = self._prepare_inputs(
+            test = prepare_inputs(
                 X_test,
                 Z_test,
                 propensity_test,
-                suffix='_test',
+                preprocessor=cov.preprocessor,
                 use_propensity=use_propensity,
+                suffix='_test',
             )
 
         adaptive_coding = gp.adaptive_coding
@@ -475,6 +478,7 @@ class BCFModel(BaseModel):
 
         n_train, p_x = cov.X.shape
         self._store_settings(
+            preprocessor=cov.preprocessor,
             ppd_key=keys.pop(),
             outcome_model=gp.outcome_model,
             num_burnin=num_burnin,
@@ -552,29 +556,16 @@ class BCFModel(BaseModel):
         propensity: Float[ArrayLike, ' m'] | Series | None,
         *,
         suffix: str = '',
-        use_propensity: bool | None = None,
     ) -> tuple[Real[Array, 'm p'], Real[Array, ' m'], Float[Array, ' m'] | None]:
         """Validate the prediction inputs, named with `suffix`, and convert them to arrays."""
-        X_arr = self._prepare_x(X, name=f'X{suffix}')
-        if Z is None:
-            msg = f'Z{suffix} must be provided with X{suffix}'
-            raise ValueError(msg)
-        Z_arr = _coerce_response(Z, name=f'Z{suffix}')
-        check_rows(X_arr, Z_arr, f'Z{suffix}', f'X{suffix}')
-        if use_propensity is None:
-            use_propensity = self.propensity_covariate != 'none'
-        if not use_propensity:
-            pihat = None
-        elif propensity is None:
-            msg = (
-                f'propensity{suffix} must be provided, since the model uses'
-                ' propensity scores'
-            )
-            raise ValueError(msg)
-        else:
-            pihat = _coerce_response(propensity, name=f'propensity{suffix}')
-            check_rows(X_arr, pihat, f'propensity{suffix}', f'X{suffix}')
-        return X_arr, Z_arr, pihat
+        return prepare_inputs(
+            X,
+            Z,
+            propensity,
+            preprocessor=self._preprocessor,
+            use_propensity=self.propensity_covariate != 'none',
+            suffix=suffix,
+        )
 
     def _predict_terms(
         self,
@@ -1024,6 +1015,36 @@ class BCFModel(BaseModel):
         else:
             out += '\nUser-provided propensity scores were included in the model'
         return f'{out}\n{self._describe_sampler()}'
+
+
+def prepare_inputs(
+    X: Real[ArrayLike, 'm p'] | DataFrame,
+    Z: Real[ArrayLike, ' m'] | Series | None,
+    propensity: Float[ArrayLike, ' m'] | Series | None,
+    *,
+    preprocessor: Preprocessor | None,
+    use_propensity: bool,
+    suffix: str = '',
+) -> tuple[Real[Array, 'm p'], Real[Array, ' m'], Float[Array, ' m'] | None]:
+    """Validate the prediction inputs, named with `suffix`, and convert them to arrays."""
+    X_arr = prepare_x(X, preprocessor, name=f'X{suffix}')
+    if Z is None:
+        msg = f'Z{suffix} must be provided with X{suffix}'
+        raise ValueError(msg)
+    Z_arr = _coerce_response(Z, name=f'Z{suffix}')
+    check_rows(X_arr, Z_arr, f'Z{suffix}', f'X{suffix}')
+    if not use_propensity:
+        pihat = None
+    elif propensity is None:
+        msg = (
+            f'propensity{suffix} must be provided, since the model uses'
+            ' propensity scores'
+        )
+        raise ValueError(msg)
+    else:
+        pihat = _coerce_response(propensity, name=f'propensity{suffix}')
+        check_rows(X_arr, pihat, f'propensity{suffix}', f'X{suffix}')
+    return X_arr, Z_arr, pihat
 
 
 def check_treatment(

@@ -33,7 +33,6 @@ from types import MappingProxyType
 from typing import Any, Literal, overload
 from warnings import warn
 
-import numpy as np
 from jax import numpy as jnp
 from jax.scipy.special import ndtri
 from jaxtyping import Array, Float, Float32, Real
@@ -41,7 +40,7 @@ from jaxtyping import Array, Float, Float32, Real
 from bartz._interface import Series
 from bartz._jaxext import forbid_x64, jit
 from bartz.bcf import bcf
-from bartz.bcf._bcf import fold_chains
+from bartz.bcf._bcf import any_not_binary, fold_chains
 from bartz.mcmcstep._state import ArrayLike, FloatLike
 from bartz.prepcovars import RangeEvenBinner
 from bartz.stochtree._preprocess import DataFrame, Preprocessor
@@ -70,7 +69,6 @@ from bartz.stochtree._stochtree import (
     requested_terms,
     resolve_variance_prior,
     select_covariates,
-    standardize_y,
     summarize_predictions,
     summarize_samples,
     transform_prediction,
@@ -429,7 +427,6 @@ class BCFModel(BaseModel):
             warn(msg)
             adaptive_coding = False
 
-        y_bar, y_std, _ = standardize_y(y, is_probit, gp.standardize)
         sample_sigma2_global = gp.sample_sigma2_global and not is_probit
         prior_kw, sigma2_init = resolve_priors(
             gp, pfp, tfp, y, adaptive_coding=adaptive_coding
@@ -439,7 +436,7 @@ class BCFModel(BaseModel):
         kwargs: dict = dict(
             x_train=cov.X,
             y_train=y.astype(jnp.float32),
-            z_train=Z.astype(jnp.float32),
+            z_train=Z,
             pihat_train=pihat,
             include_pihat_in_mu=gp.propensity_covariate in ('prognostic', 'both'),
             include_pihat_in_tau=gp.propensity_covariate
@@ -476,6 +473,8 @@ class BCFModel(BaseModel):
         )
         self._bcf = bcf(**kwargs)
 
+        # read the outcome scale back from `bcf`, which applied it
+        y_bar = self._bcf.offset if is_probit else self._bcf._y_mean  # noqa: SLF001
         n_train, p_x = cov.X.shape
         self._store_settings(
             preprocessor=cov.preprocessor,
@@ -489,7 +488,7 @@ class BCFModel(BaseModel):
             sample_sigma2_global=sample_sigma2_global,
             sigma2_init=sigma2_init,
             y_bar=y_bar,
-            y_std=y_std,
+            y_std=self._bcf._y_std,  # noqa: SLF001
             standardize=gp.standardize,
         )
         self.p_x = p_x
@@ -572,14 +571,15 @@ class BCFModel(BaseModel):
         X: Real[Array, 'm p'],
         Z: Real[Array, ' m'],
         pihat: Float[Array, ' m'] | None,
+        *,
+        scale: Literal['linear', 'probability'] = 'linear',
+        type_: Literal['posterior', 'mean'] = 'posterior',
     ) -> tuple[
-        Float32[Array, 'm num_samples'],
-        Float32[Array, 'm num_samples'],
-        Float32[Array, 'm num_samples'],
+        Float32[Array, 'm ...'], Float32[Array, 'm ...'], Float32[Array, 'm ...']
     ]:
-        """Return the prognostic function, the treatment effect, and the expected outcome."""
+        """Return the prognostic function, the treatment effect, and the expected outcome, see `transform_prediction`."""
         pred = self._bcf.predict(X, pihat_test=pihat)
-        return combine_terms(pred['mu'], pred['tau'], Z)
+        return combine_terms(pred['mu'], pred['tau'], Z, scale, type_)
 
     @overload
     def predict(
@@ -680,7 +680,9 @@ class BCFModel(BaseModel):
         terms_tuple = check_predict_args(
             type, scale, terms, self.probit_outcome_model, (*BCF_TERMS, 'all')
         )
-        mu, tau, y_hat = self._predict_terms(*self._prepare_inputs(X, Z, propensity))
+        mu, tau, y_hat = self._predict_terms(
+            *self._prepare_inputs(X, Z, propensity), scale=scale, type_=type
+        )
         values = {
             'y_hat': y_hat,
             'mu_hat': mu,
@@ -689,10 +691,7 @@ class BCFModel(BaseModel):
             'cate': tau,
         }
         return pack_terms(
-            {
-                k: transform_prediction(values[k], scale, type)
-                for k in requested_terms(terms_tuple, BCF_TERMS)
-            }
+            {k: values[k] for k in requested_terms(terms_tuple, BCF_TERMS)}
         )
 
     def compute_contrast(  # noqa: PLR0917, positional like in stochtree
@@ -748,10 +747,8 @@ class BCFModel(BaseModel):
         )
         args_1 = self._prepare_inputs(X_1, Z_1, propensity_1, suffix='_1')
         args_0 = self._prepare_inputs(X_0, Z_0, propensity_0, suffix='_0')
-        *_, y_hat_1 = self._predict_terms(*args_1)
-        *_, y_hat_0 = self._predict_terms(*args_0)
-        pred_1 = transform_prediction(y_hat_1, scale, 'posterior')
-        pred_0 = transform_prediction(y_hat_0, scale, 'posterior')
+        *_, pred_1 = self._predict_terms(*args_1, scale=scale)
+        *_, pred_0 = self._predict_terms(*args_0, scale=scale)
         return transform_prediction(pred_1 - pred_0, 'linear', type)
 
     @overload
@@ -1049,18 +1046,17 @@ def prepare_inputs(
 
 def check_treatment(
     Z_train: Real[ArrayLike, ' n'] | Series, X: Real[Array, 'n p']
-) -> tuple[Real[Array, ' n'], bool]:
+) -> tuple[Float32[Array, ' n'], bool]:
     """Check the treatment is binary, and return whether it has both values."""
-    Z = _coerce_response(Z_train, name='Z_train')
+    Z = _coerce_response(Z_train, name='Z_train').astype(jnp.float32)
     check_rows(X, Z, 'Z_train')
-    values = np.unique(np.asarray(Z))
-    if not np.isin(values, (0, 1)).all():
+    if any_not_binary(Z):
         msg = (
             'Z_train must be a binary treatment with values 0 and 1;'
             ' continuous and multivariate treatments are not supported'
         )
         raise NotImplementedError(msg)
-    return Z, values.size == 2
+    return Z, jnp.unique(Z).size == 2
 
 
 def check_propensity(
@@ -1174,15 +1170,15 @@ def forest_varprob(
         return jnp.append(weights, 1.0 / cov.num_original)
 
 
-@jit
+@jit(static_argnames=('scale', 'type_'))
 def combine_terms(
     mu: Float32[Array, 'num_samples m'],
     tau: Float32[Array, 'num_samples m'],
     Z: Real[Array, ' m'],
-) -> tuple[
-    Float32[Array, 'm num_samples'],
-    Float32[Array, 'm num_samples'],
-    Float32[Array, 'm num_samples'],
-]:
-    """Transpose `mu` and `tau` to stochtree's layout and compute ``mu + Z * tau``."""
-    return mu.T, tau.T, (mu + Z * tau).T
+    scale: Literal['linear', 'probability'],
+    type_: Literal['posterior', 'mean'],
+) -> tuple[Float32[Array, 'm ...'], Float32[Array, 'm ...'], Float32[Array, 'm ...']]:
+    """Compute ``mu + Z * tau``, and convert the terms to stochtree's layout, see `transform_prediction`."""
+    terms = mu, tau, mu + Z * tau
+    mu, tau, y_hat = (transform_prediction(t.T, scale, type_) for t in terms)
+    return mu, tau, y_hat

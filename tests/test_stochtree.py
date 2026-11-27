@@ -2542,6 +2542,13 @@ def test_bcf_sample_sigma2_global_false(bcf_data: _BCFData, keys: split) -> None
     assert_allclose(residuals.std(), 0.5 * m.y_std, rtol=0.05)
 
 
+def test_bcf_outcome_scale_from_bcf(bcf_data: _BCFData, keys: split) -> None:
+    """The outcome scale is the one applied by `bcf`, even if `bcf_kwargs` changes it."""
+    m = _sample_bcf(bcf_data, keys.pop(), bcf_kwargs={'standardize': False})
+    assert_array_equal(m.y_bar, jnp.float32(0.0))
+    assert_array_equal(m.y_std, jnp.float32(1.0))
+
+
 def test_bcf_chains_and_thinning(bcf_data: _BCFData, keys: split) -> None:
     """The samples of all chains are concatenated, after thinning."""
     m = _sample_bcf(

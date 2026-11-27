@@ -878,7 +878,7 @@ class BARTModel(BaseModel):
 
         if self.sample_sigma2_global:
             sigma = self._bart.get_error_sdev()
-            self.global_var_samples = (sigma * self.y_std) ** 2
+            self.global_var_samples = jnp.square(sigma * self.y_std)
         else:
             self.global_var_samples = None
 

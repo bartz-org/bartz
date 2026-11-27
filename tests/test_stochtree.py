@@ -45,12 +45,17 @@ from jaxtyping import Key, Shaped
 from numpy.testing import assert_array_less
 from numpy.typing import ArrayLike
 from pytest_subtests import SubTests
+from scipy import stats
 
 import bartz.stochtree as bst
+from bartz._interface import varcount
 from bartz._jaxext import jaxtyping_disabled, split
 from bartz._typing import kwdict
+from bartz.stochtree._bcf import resolve_priors as resolve_bcf_priors
 from bartz.stochtree._preprocess import Preprocessor, to_narwhals
+from bartz.stochtree._stochtree import build_dataclass
 from bartz.testing import gen_data
+from tests.test_bcf import gen_bcf_data
 from tests.util import (
     EQX_RUNTIME_ERRORS,
     assert_allclose,
@@ -2028,3 +2033,812 @@ class TestPreprocessing:
                 general_params={'random_seed': keys.pop()},
                 **_SAMPLE_KW,
             )
+
+
+class _BCFData(NamedTuple):
+    X_train: Shaped[np.ndarray, 'n p']
+    Z_train: Shaped[np.ndarray, ' n']
+    y_train: Shaped[np.ndarray, ' n']
+    pihat_train: Shaped[np.ndarray, ' n']
+    X_test: Shaped[np.ndarray, 'm p']
+    Z_test: Shaped[np.ndarray, ' m']
+    pihat_test: Shaped[np.ndarray, ' m']
+
+
+def _make_bcf(
+    keys: split, *, binary: bool = False, n: int = N_TRAIN, n_test: int = N_TEST
+) -> _BCFData:
+    """Generate BCF data as float64 numpy arrays, which both packages accept."""
+    data = gen_bcf_data(keys.pop(), n=n + n_test, noise_scale=1.0)
+    y = np.asarray(data.y, np.float64)
+    if binary:
+        y = (y > np.median(y)).astype(np.int64)
+    x, z, pihat = (np.asarray(a, np.float64) for a in (data.x, data.z, data.pihat))
+    return _BCFData(
+        X_train=x[:n, :],
+        Z_train=z[:n],
+        y_train=y[:n],
+        pihat_train=pihat[:n],
+        X_test=x[n:, :],
+        Z_test=z[n:],
+        pihat_test=pihat[n:],
+    )
+
+
+@pytest.fixture
+def bcf_data(keys: split) -> _BCFData:
+    """Continuous BCF train/test data with the module's common shapes."""
+    return _make_bcf(keys)
+
+
+def _sample_bcf(
+    data: _BCFData,
+    key: Key[Array, ''],
+    *,
+    general_params: Mapping[str, Any] = MappingProxyType({}),
+    test: bool = True,
+    **kwargs: Any,
+) -> bst.BCFModel:
+    """Sample a `BCFModel` with the module's common settings."""
+    m = bst.BCFModel()
+    test_kw: dict = (
+        dict(X_test=data.X_test, Z_test=data.Z_test, propensity_test=data.pihat_test)
+        if test
+        else {}
+    )
+    m.sample(
+        data.X_train,
+        data.Z_train,
+        data.y_train,
+        data.pihat_train,
+        **test_kw,
+        general_params=dict(general_params, random_seed=key),
+        **dict(_SAMPLE_KW, **kwargs),
+    )
+    return m
+
+
+def test_bcf_smoke(bcf_data: _BCFData, keys: split, subtests: SubTests) -> None:
+    """Sample a continuous BCF model and check the cached outputs."""
+    data = bcf_data
+    m = _sample_bcf(data, keys.pop())
+    n, p = data.X_train.shape
+    shape = (n, NUM_MCMC)
+    test_shape = (N_TEST, NUM_MCMC)
+
+    with subtests.test('attributes'):
+        assert m.is_sampled()
+        assert (m.n_train, m.n_test, m.p_x, m.num_samples) == (n, N_TEST, p, NUM_MCMC)
+        assert m.has_test
+        assert m.binary_treatment
+        assert not m.adaptive_coding
+        assert m.propensity_covariate == 'prognostic'
+
+    with subtests.test('samples'):
+        assert nnone(m.global_var_samples).shape == (NUM_MCMC,)
+        assert nnone(m.leaf_scale_mu_samples).shape == (NUM_MCMC,)
+        assert m.leaf_scale_tau_samples is None
+        assert nnone(m.tau_0_samples).shape == (1, NUM_MCMC)
+        assert m.b0_samples is None
+        assert m.b1_samples is None
+
+    with subtests.test('train'):
+        assert m.mu_hat_train.shape == m.tau_hat_train.shape == shape
+        expected = m.mu_hat_train + data.Z_train[:, None] * m.tau_hat_train
+        assert_close_matrices(m.y_hat_train, expected, rtol=1e-6)
+
+    with subtests.test('test'):
+        pred = m.predict(data.X_test, data.Z_test, data.pihat_test)
+        assert nnone(m.mu_hat_test).shape == test_shape
+        assert_close_matrices(pred['mu_hat'], nnone(m.mu_hat_test), rtol=1e-6)
+        assert_close_matrices(pred['tau_hat'], nnone(m.tau_hat_test), rtol=1e-6)
+        assert_close_matrices(pred['y_hat'], nnone(m.y_hat_test), rtol=1e-6)
+
+
+def test_bcf_predict(bcf_data: _BCFData, keys: split, subtests: SubTests) -> None:
+    """Check `predict`'s terms, types and scales, and the methods built on it."""
+    data = bcf_data
+    m = _sample_bcf(data, keys.pop(), test=False)
+    X, Z, pihat = data.X_test, data.Z_test, data.pihat_test
+
+    with subtests.test('terms'):
+        full = m.predict(X, Z, pihat)
+        assert list(full) == [
+            'y_hat',
+            'mu_hat',
+            'tau_hat',
+            'prognostic_function',
+            'cate',
+        ]
+        assert_array_equal(full['prognostic_function'], full['mu_hat'])
+        assert_array_equal(full['cate'], full['tau_hat'])
+        assert_array_equal(m.predict(X, Z, pihat, terms='cate'), full['cate'])
+        two = m.predict(X, Z, pihat, terms=['mu', 'y_hat'])
+        assert list(two) == ['y_hat', 'mu_hat']
+
+    with subtests.test('type'):
+        mean = m.predict(X, Z, pihat, type='mean', terms='tau')
+        assert_close_matrices(mean, full['tau_hat'].mean(axis=1), rtol=1e-6)
+
+    with subtests.test('linear in Z'):
+        ones, zeros = np.ones_like(Z), np.zeros_like(Z)
+        y1 = m.predict(X, ones, pihat, terms='y_hat')
+        y0 = m.predict(X, zeros, pihat, terms='y_hat')
+        assert_close_matrices(y1 - y0, full['tau_hat'], rtol=1e-5)
+        assert_close_matrices(y0, full['mu_hat'], rtol=1e-6)
+        contrast = m.compute_contrast(X, X, zeros, ones, pihat, pihat, type='mean')
+        assert_close_matrices(contrast, full['tau_hat'].mean(axis=1), rtol=1e-5)
+
+    with subtests.test('errors'), jaxtyping_disabled():
+        with pytest.raises(ValueError, match="scale must be 'linear'"):
+            m.predict(X, Z, pihat, scale='probability')
+        with pytest.raises(ValueError, match="'linear' or 'probability'"):
+            m.predict(X, Z, pihat, scale='class')  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValueError, match='unknown term'):
+            m.predict(X, Z, pihat, terms='rfx')  # ty: ignore[no-matching-overload]
+        with pytest.raises(ValueError, match='propensity must be provided'):
+            m.predict(X, Z)
+        with pytest.raises(ValueError, match='propensity_1 must be provided'):
+            m.compute_contrast(X, X, Z, Z, pihat)
+        with pytest.raises(ValueError, match='X and Z length mismatch'):
+            m.predict(X, Z[1:], pihat)
+
+
+def test_bcf_interval_and_predictive(
+    bcf_data: _BCFData, keys: split, subtests: SubTests
+) -> None:
+    """Check the posterior intervals and the posterior predictive draws."""
+    data = bcf_data
+    m = _sample_bcf(data, keys.pop(), test=False)
+    X, Z, pihat = data.X_test, data.Z_test, data.pihat_test
+    full = m.predict(X, Z, pihat)
+
+    with subtests.test('interval'):
+        interval = m.compute_posterior_interval(X, Z, pihat, terms='cate', level=0.9)
+        cate = np.asarray(full['cate'])
+        assert_close_matrices(
+            interval['lower'], np.quantile(cate, 0.05, axis=1), rtol=1e-6
+        )
+        assert_close_matrices(
+            interval['upper'], np.quantile(cate, 0.95, axis=1), rtol=1e-6
+        )
+        assert m.compute_posterior_interval(X, Z, pihat).keys() == full.keys()
+        with pytest.raises(EQX_RUNTIME_ERRORS, match='level'):
+            m.compute_posterior_interval(X, Z, pihat, level=0.0)
+
+    with subtests.test('posterior predictive'):
+        draws = np.asarray(m.sample_posterior_predictive(X, Z, pihat))
+        num_draws = -(-1000 // m.num_samples)
+        assert draws.shape == (N_TEST, m.num_samples, num_draws)
+        sigma = np.sqrt(nnone(m.global_var_samples))
+        z = (draws - np.asarray(full['y_hat'])[:, :, None]) / sigma[:, None]
+        assert_allclose(z.mean(), 0, atol=0.05)
+        assert_allclose(z.std(), 1, rtol=0.05)
+
+        # each call gives new draws
+        draws1 = m.sample_posterior_predictive(X, Z, pihat, num_draws_per_sample=1)
+        assert draws1.shape == (N_TEST, m.num_samples)
+        assert_different_matrices(draws1, draws[:, :, 0], rtol=0.1, atol=0)
+
+
+def test_bcf_extract_parameter(bcf_data: _BCFData, keys: split) -> None:
+    """`extract_parameter` returns the sample attributes by stochtree's names."""
+    m = _sample_bcf(
+        bcf_data, keys.pop(), general_params={'adaptive_coding': True}, test=False
+    )
+    aliases = {
+        'global_var_samples': ('sigma2', 'global_error_scale', 'sigma2_global'),
+        'leaf_scale_mu_samples': ('sigma2_leaf_mu', 'leaf_scale_mu', 'mu_leaf_scale'),
+        'tau_0_samples': ('tau_0', 'treatment_intercept', 'tau_intercept'),
+        'y_hat_train': ('y_hat_train',),
+        'tau_hat_train': ('tau_hat_train', 'cate_train'),
+        'mu_hat_train': ('mu_hat_train', 'prognostic_function_train'),
+    }
+    for attr, terms in aliases.items():
+        for term in terms:
+            value = m.extract_parameter(term)  # ty: ignore[invalid-argument-type]
+            assert value is getattr(m, attr), term
+    coding = m.extract_parameter('adaptive_coding')
+    assert_array_equal(coding, jnp.stack([nnone(m.b0_samples), nnone(m.b1_samples)]))
+    for term, what in (
+        ('sigma2_leaf_tau', 'treatment effect forest leaf variance'),
+        ('y_hat_test', 'test set mean function'),
+        ('cate_test', 'test set treatment effect'),
+        ('mu_hat_test', 'test set prognostic'),
+    ):
+        with pytest.raises(ValueError, match=f'does not have {what}'):
+            m.extract_parameter(term)
+    with jaxtyping_disabled(), pytest.raises(ValueError, match='not a valid BCF'):
+        m.extract_parameter('sigma2_leaf')  # ty: ignore[invalid-argument-type]
+
+
+def test_bcf_binary(keys: split) -> None:
+    """Sample a probit BCF model and check the probability-scale outputs."""
+    data = _make_bcf(keys, binary=True)
+    m = _sample_bcf(
+        data,
+        keys.pop(),
+        general_params={'outcome_model': bst.OutcomeModel('binary', 'probit')},
+    )
+    X, Z, pihat = data.X_test, data.Z_test, data.pihat_test
+    assert m.probit_outcome_model
+    assert not m.sample_sigma2_global
+    assert m.global_var_samples is None
+
+    prob = np.asarray(m.predict(X, Z, pihat, terms='y_hat', scale='probability'))
+    assert_array_less(0, prob)
+    assert_array_less(prob, 1)
+    assert_close_matrices(prob, ndtr(nnone(m.y_hat_test)), rtol=1e-6)
+
+    ones, zeros = np.ones_like(Z), np.zeros_like(Z)
+    contrast = m.compute_contrast(X, X, zeros, ones, pihat, pihat, scale='probability')
+    p1 = m.predict(X, ones, pihat, terms='y_hat', scale='probability')
+    p0 = m.predict(X, zeros, pihat, terms='y_hat', scale='probability')
+    assert_close_matrices(contrast, p1 - p0, rtol=1e-6)
+
+    draws = np.asarray(m.sample_posterior_predictive(X, Z, pihat))
+    assert np.isin(draws, (0, 1)).all()
+    freq = draws.mean(axis=(1, 2)).astype(np.float32)
+    assert_close_matrices(freq, prob.mean(axis=1), atol=0.08, ord=np.inf)
+
+
+@pytest.mark.parametrize('outcome', ['continuous', 'binary'])
+def test_bcf_priors(
+    outcome: Literal['continuous', 'binary'], keys: split, subtests: SubTests
+) -> None:
+    """The priors of `bcf` follow stochtree's settings and defaults."""
+    is_probit = outcome == 'binary'
+    data = _make_bcf(keys, binary=is_probit)
+    gp: dict = {'outcome_model': bst.OutcomeModel(outcome)}
+    pfp = {'num_trees': 30, 'sigma2_leaf_shape': 5.0, 'sigma2_leaf_scale': 0.3}
+    tfp = {'num_trees': 10, 'sigma2_leaf_init': 0.7, 'tau_0_prior_var': 2.0}
+    m = _sample_bcf(
+        data,
+        keys.pop(),
+        general_params=gp,
+        prognostic_forest_params=pfp,
+        treatment_effect_forest_params=tfp,
+        test=False,
+    )
+    state = m._bcf._mcmc_state
+    assert state is not None
+
+    with subtests.test('explicit'):
+        # stochtree's IG(shape / 2, scale / 2) is Wishart(nu=shape, rate=scale)
+        # on the leaf precision; the sum of trees has `num_trees` times the
+        # variance of a leaf
+        prior = state.forest.sum_trees_prior_cov_inv
+        assert_allclose(nnone(prior.nu), 5.0, rtol=1e-6)
+        assert_allclose(nnone(prior.rate), 30 * 0.3, rtol=1e-6)
+        # the leaf variance of the tau forest is fixed by default
+        prior = state.forest_tau.sum_trees_prior_cov_inv
+        assert prior.nu is None
+        assert_allclose(prior.value, 1 / (10 * 0.7), rtol=1e-6)
+        assert_allclose(state.tau_0_prior_cov_inv, 1 / 2.0, rtol=1e-6)
+
+    with subtests.test('defaults'):
+        m = _sample_bcf(data, keys.pop(), general_params=gp, test=False)
+        state = m._bcf._mcmc_state
+        assert state is not None
+        # the variance of stochtree's residual, which is y - mean(y) for probit
+        var_resid = np.var(data.y_train) if is_probit else 1.0
+        prior = state.forest.sum_trees_prior_cov_inv
+        assert_allclose(nnone(prior.nu), 3.0, rtol=1e-6)
+        assert_allclose(nnone(prior.rate), 1.0, rtol=1e-6)
+        if is_probit:
+            # stochtree's prior sd of the treatment effect
+            q = stats.norm.ppf((0.6827 + 1) / 2)
+            tau_var = np.square(0.9 / (q * stats.norm.pdf(0)))
+        else:
+            tau_var = 0.5
+        prior = state.forest_tau.sum_trees_prior_cov_inv
+        assert_allclose(prior.value, 1 / tau_var, rtol=1e-5)
+        assert_allclose(state.tau_0_prior_cov_inv, 1 / var_resid, rtol=1e-6)
+
+    with subtests.test('initial values'):
+        prior_kw, sigma2_init = resolve_bcf_priors(
+            build_dataclass(bst.BCFGeneralParams, gp, ''),
+            bst.PrognosticForestParams(),
+            bst.TreatmentEffectForestParams(),
+            jnp.asarray(data.y_train),
+            adaptive_coding=False,
+        )
+        # stochtree starts the prognostic leaf variance at 2 var / num_trees
+        mu_init = 1 / 250 if is_probit else 2 / 250
+        assert_allclose(prior_kw['leaf_prior_cov_inv_mu'], 1 / mu_init, rtol=1e-6)
+        assert sigma2_init == 1.0
+
+
+@pytest.mark.parametrize(
+    'propensity_covariate', ['none', 'prognostic', 'treatment_effect', 'both']
+)
+def test_bcf_propensity_covariate(
+    bcf_data: _BCFData, keys: split, propensity_covariate: str
+) -> None:
+    """The propensity score is a covariate only of the forests selected."""
+    m = _sample_bcf(
+        bcf_data,
+        keys.pop(),
+        general_params={'propensity_covariate': propensity_covariate},
+    )
+    assert m.propensity_covariate == propensity_covariate
+    state = m._bcf._mcmc_state
+    assert state is not None
+    _, p = bcf_data.X_train.shape
+    in_mu = propensity_covariate in ('prognostic', 'both')
+    in_tau = propensity_covariate in ('treatment_effect', 'both')
+    num_vars = p if propensity_covariate == 'none' else p + 1
+    for forest, used in ((state.forest, in_mu), (state.forest_tau, in_tau)):
+        assert forest.max_split.shape == (num_vars,)
+        if num_vars > p:
+            assert (forest.max_split[-1] > 0) == used
+    if propensity_covariate == 'none':
+        assert 'not used in either forest' in str(m)
+        # the propensity score is ignored
+        pred = m.predict(bcf_data.X_test, bcf_data.Z_test)
+        assert_array_equal(pred['y_hat'], nnone(m.y_hat_test))
+
+
+@pytest.mark.parametrize(
+    ('params', 'blocked'),
+    [
+        ({'prognostic_forest_params': {'keep_vars': [0, 2]}}, ((1, 3, 4), ())),
+        ({'treatment_effect_forest_params': {'drop_vars': np.array([1])}}, ((), (1,))),
+        (
+            {
+                'prognostic_forest_params': {'drop_vars': [0]},
+                'treatment_effect_forest_params': {'keep_vars': [0]},
+            },
+            ((0,), (1, 2, 3, 4)),
+        ),
+        (
+            {
+                'general_params': {
+                    'variable_weights': np.array([1.0, 0.0, 2.0, 1.0, 1.0])
+                },
+                'treatment_effect_forest_params': {'drop_vars': [4]},
+            },
+            ((1,), (1, 4)),
+        ),
+    ],
+)
+def test_bcf_blocked_covariates(
+    bcf_data: _BCFData,
+    keys: split,
+    params: dict,
+    blocked: tuple[tuple[int, ...], tuple[int, ...]],
+) -> None:
+    """Each forest splits only on its covariates, with stochtree's weights."""
+    m = _sample_bcf(bcf_data, keys.pop(), **params, test=False)
+    gp = params.get('general_params', {})
+    blocked_mu, blocked_tau = blocked
+    state = m._bcf._mcmc_state
+    assert state is not None
+    _, p = bcf_data.X_train.shape
+    weights = np.ones(p) / p if 'variable_weights' not in gp else gp['variable_weights']
+    for forest, trace, forest_blocked, has_pihat in (
+        (state.forest, m._bcf._main_trace.mu, blocked_mu, True),
+        (state.forest_tau, m._bcf._main_trace.tau, blocked_tau, False),
+    ):
+        is_blocked = np.isin(np.arange(p + 1), forest_blocked)
+        counts = np.asarray(varcount(p + 1, trace).sum(axis=0))
+        assert_array_equal(
+            counts[is_blocked], np.zeros(len(forest_blocked), counts.dtype)
+        )
+        blocked_split = np.asarray(forest.max_split[is_blocked])
+        assert_array_equal(blocked_split, np.zeros_like(blocked_split))
+        assert (forest.max_split[-1] > 0) == has_pihat
+        # the propensity score weighs as an original covariate with the
+        # default weights, before normalization
+        expected = np.append(np.where(is_blocked[:p], 0.0, weights), 1 / p)
+        expected = expected.astype(np.float32)
+        log_s = forest.sparsity.log_s
+        if log_s is None:
+            assert not forest_blocked
+            assert 'variable_weights' not in gp
+        else:
+            varprob = np.exp(np.asarray(log_s))
+            used = expected > 0
+            assert_close_matrices(
+                varprob[used] / varprob[used].sum(),
+                expected[used] / expected[used].sum(),
+                rtol=1e-6,
+            )
+
+
+def test_bcf_adaptive_coding(bcf_data: _BCFData, keys: split) -> None:
+    """Adaptive coding samples the coding weights, unless the treatment is constant."""
+    data = bcf_data
+    gp = {
+        'adaptive_coding': True,
+        'control_coding_init': -0.3,
+        'treated_coding_init': 0.7,
+    }
+    m = _sample_bcf(data, keys.pop(), general_params=gp, test=False)
+    assert m.adaptive_coding
+    assert 'estimated with adaptive coding' in str(m)
+    b0, b1 = nnone(m.b0_samples), nnone(m.b1_samples)
+    assert b0.shape == b1.shape == (NUM_MCMC,)
+    assert b0.std() > 0
+    assert b1.std() > 0
+    # with adaptive coding, the prognostic function is the outcome at Z=0
+    zeros = np.zeros_like(data.Z_train)
+    y0 = m.predict(data.X_train, zeros, data.pihat_train, terms='y_hat')
+    assert_close_matrices(y0, m.mu_hat_train, rtol=1e-6)
+
+    prior_kw, _ = resolve_bcf_priors(
+        build_dataclass(bst.BCFGeneralParams, gp, ''),
+        bst.PrognosticForestParams(),
+        bst.TreatmentEffectForestParams(),
+        jnp.asarray(data.y_train),
+        adaptive_coding=True,
+    )
+    assert prior_kw['init_kw']['b_init'] == (-0.3, 0.7)
+
+    m = bst.BCFModel()
+    with pytest.warns(UserWarning, match='Adaptive coding is only compatible'):
+        m.sample(
+            data.X_train,
+            np.zeros_like(data.Z_train),
+            data.y_train,
+            data.pihat_train,
+            general_params=dict(gp, random_seed=keys.pop()),
+            **_SAMPLE_KW,
+        )
+    assert not m.adaptive_coding
+    assert not m.binary_treatment
+    assert m.b0_samples is None
+    assert 'Treatment was univariate but not binary' in str(m)
+
+
+def test_bcf_sample_sigma2_global_false(bcf_data: _BCFData, keys: split) -> None:
+    """With `sample_sigma2_global=False` the error variance stays at its start."""
+    data = bcf_data._replace(y_train=100 * bcf_data.y_train)
+    gp = {'sample_sigma2_global': False, 'sigma2_global_init': 0.25}
+    with pytest.warns(UserWarning, match='`error_cov_inv` has no prior'):
+        m = _sample_bcf(data, keys.pop(), general_params=gp, test=False)
+    assert not m.sample_sigma2_global
+    assert m.global_var_samples is None
+    assert 'global error variance model' not in str(m)
+    with pytest.raises(ValueError, match='does not have global variance'):
+        m.extract_parameter('sigma2')
+    sigma = m._bcf.sigma_trace
+    assert_close_matrices(sigma, jnp.full(sigma.shape, 0.5 * m.y_std), rtol=1e-6)
+    draws = m.sample_posterior_predictive(data.X_train, data.Z_train, data.pihat_train)
+    residuals = np.asarray(draws) - np.asarray(m.y_hat_train)[:, :, None]
+    assert_allclose(residuals.std(), 0.5 * m.y_std, rtol=0.05)
+
+
+def test_bcf_chains_and_thinning(bcf_data: _BCFData, keys: split) -> None:
+    """The samples of all chains are concatenated, after thinning."""
+    m = _sample_bcf(
+        bcf_data, keys.pop(), general_params={'num_chains': 2, 'keep_every': 2}
+    )
+    assert (m.num_chains, m.keep_every, m.num_samples) == (2, 2, 2 * NUM_MCMC)
+    assert m.y_hat_train.shape == (N_TRAIN, 2 * NUM_MCMC)
+    assert nnone(m.tau_0_samples).shape == (1, 2 * NUM_MCMC)
+    assert 'with 2 chains' in str(m)
+    assert 'retaining every 2th iteration' in str(m)
+
+
+def test_bcf_dataframe(keys: split) -> None:
+    """Dataframes are preprocessed, and covariates can be selected by name."""
+    data = _make_bcf(keys)
+    rng = np.random.default_rng(int_seed(keys.pop()))
+
+    def make_df(x: Shaped[np.ndarray, 'n p']) -> pd.DataFrame:
+        (n,) = x[:, 0].shape
+        cat = pd.Categorical(rng.choice(['a', 'b', 'c'], n), categories=['a', 'b', 'c'])
+        return pd.DataFrame({'x0': x[:, 0], 'x1': x[:, 1], 'cat': cat})
+
+    df_train = make_df(data.X_train)
+    m = bst.BCFModel()
+    m.sample(
+        df_train,
+        data.Z_train,
+        data.y_train,
+        data.pihat_train,
+        general_params={'random_seed': keys.pop()},
+        treatment_effect_forest_params={'drop_vars': ['cat']},
+        **_SAMPLE_KW,
+    )
+    assert m.p_x == 5
+    state = m._bcf._mcmc_state
+    assert state is not None
+    cat_split = np.asarray(state.forest_tau.max_split[2:5])
+    assert_array_equal(cat_split, np.zeros_like(cat_split))
+    assert np.all(np.asarray(state.forest.max_split) > 0)
+    df_test = make_df(data.X_test)
+    pred = m.predict(df_test, data.Z_test, data.pihat_test, terms='y_hat')
+    assert pred.shape == (N_TEST, NUM_MCMC)
+    with pytest.raises(TypeError, match='must also be a DataFrame'):
+        m.predict(data.X_test, data.Z_test, data.pihat_test)
+
+
+def test_bcf_x64(bcf_data: _BCFData) -> None:
+    """Check `BCFModel` raises under `jax_enable_x64` or with 64-bit jax inputs."""
+    data = bcf_data
+    args = data.X_train, data.Z_train, data.y_train, data.pihat_train
+    with raises_x64_enabled():
+        bst.BCFModel().sample(*args, **_SAMPLE_KW)
+    args64 = (*args[:2], to_64_bit(jnp.asarray(data.y_train)), args[3])
+    with pytest.raises(TypeError, match='`y_train` has dtype float64'):
+        bst.BCFModel().sample(*args64, **_SAMPLE_KW)
+
+
+def test_bcf_input_errors(bcf_data: _BCFData, subtests: SubTests) -> None:
+    """Unsupported or inconsistent inputs raise before running the MCMC."""
+    data = bcf_data
+    args = data.X_train, data.Z_train, data.y_train, data.pihat_train
+    m = bst.BCFModel()
+
+    with subtests.test('num_gfr'):
+        with pytest.raises(TypeError, match='num_gfr'):
+            m.sample(*args)  # ty: ignore[missing-argument]
+        kw: dict = dict(_SAMPLE_KW, num_gfr=1)
+        with pytest.raises(NotImplementedError, match='grow-from-root'):
+            m.sample(*args, **kw)
+
+    with subtests.test('positional'), pytest.raises(TypeError, match='positional'):
+        m.sample(
+            *args,
+            data.X_test,  # ty: ignore[too-many-positional-arguments]
+            **_SAMPLE_KW,
+        )
+
+    with (
+        subtests.test('observation_weights'),
+        pytest.raises(NotImplementedError, match='observation_weights'),
+    ):
+        m.sample(*args, observation_weights=np.ones(N_TRAIN), **_SAMPLE_KW)
+
+    with (
+        subtests.test('continuous treatment'),
+        pytest.raises(NotImplementedError, match='binary treatment'),
+    ):
+        m.sample(data.X_train, data.pihat_train, data.y_train, **_SAMPLE_KW)
+
+    with subtests.test('propensity'):
+        with pytest.raises(NotImplementedError, match='propensity_train is required'):
+            m.sample(*args[:3], **_SAMPLE_KW)
+        with (
+            jaxtyping_disabled(),
+            pytest.raises(ValueError, match='propensity_train length mismatch'),
+        ):
+            m.sample(*args[:3], data.pihat_test, **_SAMPLE_KW)
+
+    with subtests.test('test inputs'):
+        with pytest.raises(ValueError, match='Z_test must be provided'):
+            m.sample(*args, X_test=data.X_test, **_SAMPLE_KW)
+        with pytest.raises(ValueError, match='propensity_test must be provided'):
+            m.sample(*args, X_test=data.X_test, Z_test=data.Z_test, **_SAMPLE_KW)
+
+    with subtests.test('dict keys'):
+        for name in (
+            'general_params',
+            'prognostic_forest_params',
+            'treatment_effect_forest_params',
+        ):
+            kw = {name: {'num_threads': 1}, **_SAMPLE_KW}
+            with pytest.raises(ValueError, match=f'{name} contains unsupported key'):
+                m.sample(*args, **kw)
+
+    with (
+        subtests.test('propensity_covariate'),
+        jaxtyping_disabled(),
+        pytest.raises(ValueError, match='propensity_covariate must be one of'),
+    ):
+        m.sample(*args, general_params={'propensity_covariate': 'mu'}, **_SAMPLE_KW)
+
+    with subtests.test('not sampled'):
+        assert not m.is_sampled()
+        assert str(m) == 'Empty BCFModel() object: not yet sampled'
+        X, Z, pihat = data.X_test, data.Z_test, data.pihat_test
+        calls = (
+            lambda: m.predict(X, Z, pihat),
+            lambda: m.compute_contrast(X, X, Z, Z, pihat, pihat),
+            lambda: m.compute_posterior_interval(X, Z, pihat),
+            lambda: m.sample_posterior_predictive(X, Z, pihat),
+            lambda: m.extract_parameter('sigma2'),
+            m.summary,
+        )
+        for call in calls:
+            with pytest.raises(bst.NotSampledError, match='BCFModel instance'):
+                call()
+
+
+class _BCFComparison(NamedTuple):
+    outcome: Literal['continuous', 'binary']
+    st_model: stochtree.BCFModel
+    bz_model: bst.BCFModel
+    data: _BCFData
+
+
+@pytest.fixture
+def bcf_comparison(request: pytest.FixtureRequest, keys: split) -> _BCFComparison:
+    """Sample matching models from stochtree and bartz.stochtree.
+
+    Parametrized indirectly on the outcome type ('continuous' or 'binary'),
+    with '-adaptive' to enable adaptive coding. Like in `comparison`, the
+    *same* keyword arguments are fed to both packages.
+    """
+    outcome, _, coding = request.param.partition('-')
+    is_probit = outcome == 'binary'
+    data = _make_bcf(keys, binary=is_probit, n=50, n_test=80)
+    extra: dict = {'outcome_model': bst.OutcomeModel(outcome)} if is_probit else {}
+    kwargs: dict = dict(
+        X_train=data.X_train,
+        Z_train=data.Z_train,
+        y_train=data.y_train,
+        propensity_train=data.pihat_train,
+        X_test=data.X_test,
+        Z_test=data.Z_test,
+        propensity_test=data.pihat_test,
+        num_gfr=0,
+        num_burnin=1000,
+        num_mcmc=1000,
+        general_params={
+            'random_seed': int_seed(keys.pop()),
+            'num_chains': 2,
+            'adaptive_coding': coding == 'adaptive',
+            **extra,
+        },
+        prognostic_forest_params={'num_trees': 50},
+        treatment_effect_forest_params={'num_trees': 25},
+    )
+    st_model = stochtree.BCFModel()
+    st_model.sample(**kwargs)
+    bz_model = bst.BCFModel()
+    bz_model.sample(**kwargs)
+    return _BCFComparison(outcome, st_model, bz_model, data)
+
+
+@pytest.mark.parametrize(
+    'bcf_comparison', ['continuous', 'binary', 'continuous-adaptive'], indirect=True
+)
+def test_bcf_compare_with_stochtree(
+    bcf_comparison: _BCFComparison,
+    subtests: SubTests,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """bartz.stochtree.BCFModel mixes with stochtree; per-output Rhat stays near 1.
+
+    The data are noisy enough for both MCMCs to mix. The treatment effect
+    intercept is not checked because it is weakly identified against the
+    treatment effect forest, which makes it sensitive to the known
+    discrepancies in the tree sizes.
+    """
+    st_model = bcf_comparison.st_model
+    bz_model = bcf_comparison.bz_model
+    # stochtree mixes slowly with probit or adaptive coding: with other
+    # seeds, its Rhat against itself reaches 1.07 and 1.1 respectively
+    if bz_model.adaptive_coding:
+        threshold = 1.2
+    elif bcf_comparison.outcome == 'binary':
+        threshold = 1.1
+    else:
+        threshold = 1.05
+
+    with subtests.test('y_bar'):
+        assert_allclose(bz_model.y_bar, st_model.y_bar, rtol=1e-5)
+
+    for name in ('y_hat_train', 'mu_hat_test', 'tau_hat_test'):
+        with subtests.test(f'rhat_{name}'):
+            rhat = _rhat_two_chains(getattr(bz_model, name), getattr(st_model, name))
+            assert_array_less(rhat, threshold)
+
+    if bcf_comparison.outcome == 'continuous':
+        with subtests.test('rhat_sigma'):
+            bz_sigma = np.sqrt(np.asarray(bz_model.global_var_samples))
+            st_sigma = np.sqrt(np.asarray(st_model.global_var_samples))
+            rhat = _rhat_two_chains(bz_sigma[None, :], st_sigma[None, :])
+            assert_array_less(rhat, 1.05)
+
+    _check_bcf_description_matches(bcf_comparison, subtests=subtests, capsys=capsys)
+    _check_bcf_shapes_match(bcf_comparison, subtests=subtests)
+
+
+def _check_bcf_description_matches(
+    comparison: _BCFComparison,
+    *,
+    subtests: SubTests,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Check the attributes and the descriptive outputs match stochtree."""
+    st_model = comparison.st_model
+    bz_model = comparison.bz_model
+
+    with subtests.test('attributes'):
+        for attr in (
+            'n_train',
+            'n_test',
+            'p_x',
+            'has_test',
+            'keep_every',
+            'num_samples',
+            'standardize',
+            'sample_sigma2_global',
+            'sample_sigma2_leaf_mu',
+            'sample_sigma2_leaf_tau',
+            'sample_tau_0',
+            'adaptive_coding',
+            'binary_treatment',
+            'multivariate_treatment',
+            'treatment_dim',
+            'propensity_covariate',
+            'internal_propensity_model',
+            'has_rfx',
+            'include_variance_forest',
+        ):
+            assert getattr(bz_model, attr) == getattr(st_model, attr), attr
+
+    with subtests.test('has_term'):
+        for term in ('prognostic_function', 'mu', 'cate', 'tau', 'y_hat', 'all'):
+            assert bz_model.has_term(term) == st_model.has_term(term), term
+
+    def st_description(text: str) -> str:
+        # stochtree leaves `probit_outcome_model` False when probit is set with
+        # `outcome_model`, so it describes the outcome as gaussian
+        if comparison.outcome == 'binary':
+            text = text.replace('as gaussian', 'with a probit link')
+        return text
+
+    with subtests.test('str'):
+        assert str(bz_model) == st_description(str(st_model))
+        assert repr(bz_model) == st_description(repr(st_model))
+
+    with subtests.test('summary'):
+        bz_model.summary()
+        bz_out = capsys.readouterr().out
+        st_model.summary()
+        st_out = st_description(capsys.readouterr().out)
+        number = r'-?\d+\.\d+'
+        assert re.sub(number, '#', bz_out) == re.sub(number, '#', st_out)
+
+
+def _check_bcf_shapes_match(comparison: _BCFComparison, *, subtests: SubTests) -> None:
+    """Check the outputs of the methods have the same shapes as in stochtree."""
+    st_model = comparison.st_model
+    bz_model = comparison.bz_model
+    data = comparison.data
+    X, Z, pihat = data.X_test, data.Z_test, data.pihat_test
+
+    with subtests.test('extract_parameter'):
+        terms = ['y_hat_train', 'tau_hat_test', 'mu_hat_train', 'tau_0']
+        if bz_model.sample_sigma2_global:
+            terms.append('sigma2')
+        if bz_model.adaptive_coding:
+            terms.append('adaptive_coding')
+        for term in terms:
+            bz_value = bz_model.extract_parameter(term)  # ty: ignore[invalid-argument-type]
+            st_value = st_model.extract_parameter(term)
+            assert bz_value.shape == st_value.shape, term
+
+    with subtests.test('predict'):
+        bz_pred = bz_model.predict(X, Z, pihat)
+        st_pred = st_model.predict(X=X, Z=Z, propensity=pihat)
+        assert bz_pred.keys() == {k for k, v in st_pred.items() if v is not None}
+        for key, value in bz_pred.items():
+            assert value.shape == st_pred[key].shape, key
+
+    with subtests.test('compute_posterior_interval'):
+        bz_interval = bz_model.compute_posterior_interval(X, Z, pihat)
+        st_interval = st_model.compute_posterior_interval(X=X, Z=Z, propensity=pihat)
+        assert bz_interval.keys() == st_interval.keys()
+        for term, bounds in bz_interval.items():
+            assert bounds.keys() == st_interval[term].keys()
+            for bound, value in bounds.items():
+                assert value.shape == st_interval[term][bound].shape
+
+    with subtests.test('compute_contrast'):
+        ones, zeros = np.ones_like(Z), np.zeros_like(Z)
+        bz_contrast = bz_model.compute_contrast(X, X, zeros, ones, pihat, pihat)
+        st_contrast = st_model.compute_contrast(
+            X_0=X, X_1=X, Z_0=zeros, Z_1=ones, propensity_0=pihat, propensity_1=pihat
+        )
+        assert bz_contrast.shape == np.shape(st_contrast)
+
+    with subtests.test('sample_posterior_predictive'):
+        bz_draws = bz_model.sample_posterior_predictive(X, Z, pihat)
+        st_draws = st_model.sample_posterior_predictive(X=X, Z=Z, propensity=pihat)
+        assert bz_draws.shape == st_draws.shape

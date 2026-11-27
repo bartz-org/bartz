@@ -236,10 +236,10 @@ class Bart(Module):
         [1]_. Disabled by default; pass a `SparseConfig` to enable it.
     varprob
         The probability distribution over the `p` predictors for choosing a
-        predictor to split on in a decision node a priori. Must be > 0. It does
-        not need to be normalized to sum to 1. If not specified, use a uniform
-        distribution. If `sparse` is enabled, this is used as initial value for
-        the MCMC.
+        predictor to split on in a decision node a priori. It does not need to
+        be normalized to sum to 1. A zero excludes a predictor. If not
+        specified, use a uniform distribution. If `sparse` is enabled, this is
+        only the initial value for the MCMC, and must be > 0.
     binner
         A callable that, given the training predictors and a random key,
         returns a `~bartz.prepcovars.Binner` instance. The default is
@@ -252,7 +252,8 @@ class Bart(Module):
     rm_const
         How to treat predictors with no associated decision rules (i.e., there
         are no available cutpoints for that predictor). If `True` (default),
-        they are ignored. If `False`, an error is raised if there are any.
+        they are ignored. If `False`, an error is raised if there are any,
+        apart from those excluded by `varprob`.
     sigma_df
         The degrees of freedom of the prior on the error precision. For
         multivariate regression with `k` components, the Wishart degrees of
@@ -1656,6 +1657,9 @@ def _setup_mcmc(
     devices: Literal['cpu', 'gpu'] | Device | Sequence[Device] | None,
     n_burn: int,
 ) -> tuple[State, Key[Array, ''], Device | None, Literal['cpu', 'gpu'] | None]:
+    max_split, log_s, filter_splitless_vars = process_varprob(
+        varprob, max_split, rm_const=rm_const, sparse=sparse.enabled
+    )
     sparse_kw = _process_sparsity_settings(max_split, sparse, n_burn)
 
     device_kw, device, check_platform = process_device_settings(
@@ -1675,8 +1679,8 @@ def _setup_mcmc(
         sum_trees_prior_cov_inv=sum_trees_prior_cov_inv,
         error_cov_inv=error_cov_inv,
         min_points_per_decision_node=10,
-        filter_splitless_vars=jnp.sum(max_split == 0).item() if rm_const else 0,
-        log_s=process_varprob(varprob, max_split),
+        filter_splitless_vars=filter_splitless_vars,
+        log_s=log_s,
         **sparse_kw,
         **device_kw,
     )
@@ -2130,16 +2134,69 @@ def _determine_mesh(
         # mesh already, we don't want to undo its work
 
 
-def process_varprob(
-    varprob: Float[ArrayLike, ' p'] | None, max_split: UInt[Array, ' p']
-) -> Float32[Array, ' p'] | None:
-    """Convert varprob to log_s."""
+def apply_varprob(
+    varprob: Float[ArrayLike, ' p'] | None,
+    max_split: UInt[Array, ' p'],
+    name: str,
+    *,
+    sparse: bool = False,
+) -> tuple[UInt[Array, ' p'], Float32[Array, ' p'] | None]:
+    """Block the predictors with zero `varprob` and convert it to `log_s`.
+
+    With `sparse`, `varprob` is only the initial value of the chain, so zero is
+    rejected instead of excluding the predictor.
+    """
     if varprob is None:
-        return None
-    varprob = jnp.asarray(varprob)
-    assert varprob.shape == max_split.shape, 'varprob must have shape (p,)'
-    varprob = error_if(varprob, varprob <= 0, 'varprob must be > 0')
-    return jnp.log(varprob)
+        return max_split, None
+
+    varprob = jnp.asarray(varprob, jnp.float32)
+    if varprob.shape != max_split.shape:
+        msg = f'`{name}` must have shape {max_split.shape}, got {varprob.shape}'
+        raise ValueError(msg)
+
+    if sparse:
+        valid = jnp.all(varprob > 0)
+        msg = f'`{name}` must be > 0 with sparsity, as it is only the initial value'
+    else:
+        valid = jnp.all(varprob >= 0) & jnp.any(varprob > 0)
+        msg = f'`{name}` must be >= 0, with at least one > 0'
+
+    varprob = error_if(varprob, ~valid, msg)
+    blocked = varprob == 0
+    log_s = jnp.log(jnp.where(blocked, 1.0, varprob))
+    return jnp.where(blocked, 0, max_split), log_s
+
+
+def process_varprob(
+    varprob: Float[ArrayLike, ' p'] | None,
+    max_split: UInt[Array, ' p'],
+    *,
+    rm_const: bool,
+    sparse: bool,
+) -> tuple[UInt[Array, ' p'], Float32[Array, ' p'] | None, int]:
+    """Block the predictors with zero `varprob`, and set `filter_splitless_vars`."""
+    blocked_max_split, log_s = apply_varprob(
+        varprob, max_split, 'varprob', sparse=sparse
+    )
+    if rm_const:
+        filter_splitless_vars = jnp.sum(blocked_max_split == 0).item()
+    elif varprob is None or sparse:
+        # nothing is blocked, `init` raises if some predictor has no splits
+        filter_splitless_vars = 0
+    else:
+        # `varprob` may be traced, so allow up to all but one predictor to be
+        # blocked, which is cheap with `log_s` set, and check by hand that the
+        # predictors without splits are blocked
+        unblocked = (max_split == 0) & (jnp.asarray(varprob) != 0)
+        blocked_max_split = error_if(
+            blocked_max_split,
+            jnp.any(unblocked),
+            'there are predictors with no splits and nonzero `varprob`, set '
+            '`rm_const=True` to ignore them',
+        )
+        (p,) = max_split.shape
+        filter_splitless_vars = p - 1
+    return blocked_max_split, log_s, filter_splitless_vars
 
 
 def predict_latent(

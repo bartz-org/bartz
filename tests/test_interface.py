@@ -3285,22 +3285,82 @@ class TestVarprobParam:
         vc /= vc.sum()
         assert vc[i] > vp[i] * 0.6
 
-    def test_positive(self, bkw: BartKW, subtests: SubTests) -> None:
-        """Check that an error is raised if varprob is not > 0."""
-        kw = bkw.kw
+    def test_zero(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Zero `varprob` excludes a predictor, like having no cutpoints."""
+        if bkw.sparse:
+            pytest.skip('zero varprob is invalid with sparsity')
+        vp = jnp.ones(bkw.p).at[0].set(0.0)
+        kw: dict = dict(bkw.kw, varprob=vp)
+        bart = Bart(**kw)
 
-        with subtests.test('not negative'):
-            assert bkw.p > 1
-            varprob = jnp.ones(bkw.p).at[0].set(-1.0)
-            kw_neg = dict(kw, varprob=varprob)
-            with pytest.raises(EQX_RUNTIME_ERRORS, match='varprob must be > 0'):
-                Bart(**kw_neg)
+        with subtests.test('predictor 0 is splitless'):
+            assert bart._mcmc_state.forest.max_split[0] == 0
 
-        with subtests.test('not 0'):
-            varprob = jnp.zeros(bkw.p).at[0].set(1.0)
-            kw_zero = dict(kw, varprob=varprob)
-            with pytest.raises(EQX_RUNTIME_ERRORS, match='varprob must be > 0'):
-                Bart(**kw_zero)
+        with subtests.test('varprob'):
+            expected = jnp.broadcast_to(vp / vp.sum(), bart.varprob.shape)
+            assert_close_matrices(bart.varprob, expected, rtol=1e-6)
+
+        with subtests.test('predictor 0 absent from var_tree'):
+            trace = bart._main_trace
+            active = trace.split_tree > 0
+            assert jnp.any(active)  # the test is not vacuous
+            assert jnp.all(trace.var_tree[active] != 0)
+
+        with subtests.test('rm_const=False is equivalent'):
+            bart2 = Bart(**dict(kw, rm_const=False, seed=random.clone(kw['seed'])))
+            leaf_tree = bart._mcmc_state.forest.leaf_tree
+            assert_close_matrices(
+                bart2.predict('train', kind='latent_samples'),
+                bart.predict('train', kind='latent_samples'),
+                rtol=condp(leaf_tree, 0, condf(leaf_tree, 1e-5, 1e-3)),
+                reduce_rank=True,
+            )
+
+    def test_validation(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Invalid `varprob` raises, zero is invalid with sparsity."""
+        p = bkw.p
+        disabled = SparseConfig(enabled=False)
+        with debug_nans(False):
+            nan = jnp.full(p, jnp.nan)
+        cases = (
+            ('negative', jnp.full(p, -1.0), disabled, 'with at least one > 0'),
+            ('nan', nan, disabled, 'with at least one > 0'),
+            ('all zero', jnp.zeros(p), disabled, 'with at least one > 0'),
+            (
+                'zero with sparsity',
+                jnp.ones(p).at[0].set(0.0),
+                SparseConfig(),
+                'must be > 0 with sparsity',
+            ),
+        )
+        for name, vp, sparse, match in cases:
+            with (
+                subtests.test(name),
+                pytest.raises(EQX_RUNTIME_ERRORS, match=match),
+                debug_nans(False),
+            ):
+                Bart(**dict(bkw.kw, varprob=vp, sparse=sparse))
+
+    def test_rm_const_false(self, bkw: BartKW, subtests: SubTests) -> None:
+        """With ``rm_const=False``, only the predictors excluded by `varprob` may lack cutpoints."""
+        if bkw.sparse:
+            pytest.skip('zero varprob is invalid with sparsity')
+        # the variants without sparsity bin by quantiles, so a constant
+        # predictor has no cutpoints; the settings match the `rm_const=False`
+        # run in `test_zero` to reuse its compilation
+        x = bkw.kw['x_train']
+        kw: dict = dict(bkw.kw, x_train=x.at[0, :].set(x[0, 0]), rm_const=False)
+
+        with (
+            subtests.test('not excluded raises'),
+            pytest.raises(EQX_RUNTIME_ERRORS, match='predictors with no splits'),
+        ):
+            Bart(**dict(kw, varprob=jnp.ones(bkw.p), seed=random.clone(kw['seed'])))
+
+        with subtests.test('excluded'):
+            bart = Bart(**dict(kw, varprob=jnp.ones(bkw.p).at[0].set(0.0)))
+            assert bart._mcmc_state.forest.max_split[0] == 0
+            assert jnp.all(bart.varprob[:, 0] == 0)
 
 
 def run_bart_and_block(bkw: BartKW, keys: split) -> None:

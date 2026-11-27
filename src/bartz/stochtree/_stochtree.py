@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, overload
 
 import numpy as np
-from equinox import error_if, tree_at
+from equinox import error_if
 from jax import lax, random
 from jax import numpy as jnp
 from jax.scipy.special import ndtr, ndtri
@@ -45,7 +45,7 @@ from bartz._jaxext import forbid_x64, is_key, jit, split
 from bartz.mcmcloop import MainTrace
 from bartz.mcmcstep import Wishart
 from bartz.mcmcstep._state import ArrayLike, FloatLike
-from bartz.prepcovars import BinnerFactory, RangeEvenBinner
+from bartz.prepcovars import RangeEvenBinner
 from bartz.stochtree._preprocess import DataFrame, Preprocessor, to_narwhals
 
 if TYPE_CHECKING:
@@ -781,18 +781,14 @@ class BARTModel(BaseModel):
             sample_sigma2_global or is_probit, sigma2_init_stored
         )
 
-        weights_args = resolve_variable_weights(
-            variable_weights, rm_const=bart_kwargs.get('rm_const', True)
-        )
-
         keys = random_keys(gp.random_seed)
 
         kwargs: dict = dict(
             x_train=cov.X.T,
             y_train=y_for_bartz,
             outcome_type='binary' if is_probit else 'continuous',
-            binner=weights_args.binner,
-            varprob=weights_args.varprob,
+            binner=partial(RangeEvenBinner, max_bins=256),
+            varprob=variable_weights,
             sigma_df=sigma_df_arg,
             sigma_scale=sigma_scale_arg,
             sigma_init=sigma_init_arg,
@@ -826,7 +822,6 @@ class BARTModel(BaseModel):
                     'min_points_per_decision_node': 2 * mfp.min_samples_leaf,
                     **leaf_init_kw,
                     **error_init_kw,
-                    **weights_args.init_kw,
                 },
                 **kwargs.get('init_kw', {}),
             ),
@@ -1360,47 +1355,6 @@ def check_variable_weights(
     return arr
 
 
-class VariableWeightsArgs(NamedTuple):
-    """Arguments of `Bart` that implement the variable weights."""
-
-    binner: BinnerFactory
-    """Binner that allows no splits on the covariates with zero weight."""
-
-    varprob: Float32[Array, ' p'] | None
-    """Positive variable weights, or `None` for uniform weights."""
-
-    init_kw: dict[str, int]
-    """Entries of `init_kw` needed to block the covariates with zero weight."""
-
-
-def resolve_variable_weights(
-    variable_weights: Float32[Array, ' p'] | None, *, rm_const: bool
-) -> VariableWeightsArgs:
-    """Block the covariates with zero weight from splitting."""
-    if variable_weights is None:
-        binner: BinnerFactory = partial(RangeEvenBinner, max_bins=256)
-        varprob = None
-    else:
-        blocked = variable_weights == 0
-        binner = partial(blocked_binner, blocked=blocked)
-        # bartz rejects zero weights, and never picks blocked covariates
-        varprob = jnp.where(blocked, 1.0, variable_weights)
-        valid = jnp.all(variable_weights >= 0) & jnp.any(variable_weights > 0)
-        varprob = error_if(
-            varprob, ~valid, 'variable_weights must be >= 0, with at least one > 0'
-        )
-
-    # with rm_const=True, Bart counts the blocked covariates by itself;
-    # otherwise the zero weights may be traced, so allow up to all but one to
-    # be blocked, which costs nothing extra because `varprob` is set
-    if rm_const or variable_weights is None:
-        init_kw = {}
-    else:
-        (p,) = variable_weights.shape
-        init_kw = {'filter_splitless_vars': p - 1}
-    return VariableWeightsArgs(binner, varprob, init_kw)
-
-
 def select_covariates(
     cov: Covariates,
     keep_vars: Sequence[str]
@@ -1496,18 +1450,6 @@ def covariate_indices(
 
     out_of_range = jnp.any((indices < 0) | (indices >= p))
     return error_if(indices, out_of_range, f'{name} contains indices outside [0, {p})')
-
-
-def blocked_binner(
-    X: Real[Array, 'p n'],
-    *,
-    key: Key[Array, ''] | None = None,  # noqa: ARG001
-    blocked: Bool[Array, ' p'],
-) -> RangeEvenBinner:
-    """Bin like stochtree, allowing no splits on the `blocked` covariates."""
-    binner = RangeEvenBinner(X, key=None, max_bins=256)
-    max_split = jnp.where(blocked, 0, binner.max_split)
-    return tree_at(lambda b: b.max_split, binner, max_split)
 
 
 def check_predict_args(

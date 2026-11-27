@@ -50,6 +50,7 @@ from bartz._interface import (
     _process_response_input,
     _run_mcmc,
     any_nan,
+    apply_varprob,
     check_length,
     predict_latent,
     raise_if_nan,
@@ -125,23 +126,6 @@ def make_sum_trees_prior_cov_inv(
         return Wishart(nu=2 * shape, rate=2 * scale, value=value)
     else:
         return Wishart(nu=None, rate=None, value=value)
-
-
-def apply_varprob(
-    varprob: Float[ArrayLike, ' p'] | None, max_split: UInt[Array, ' p'], name: str
-) -> tuple[UInt[Array, ' p'], Float32[Array, ' p'] | None]:
-    """Block the predictors with zero `varprob` and convert it to `log_s`."""
-    if varprob is None:
-        return max_split, None
-    varprob = jnp.asarray(varprob, jnp.float32)
-    if varprob.shape != max_split.shape:
-        msg = f'`{name}` must have shape {max_split.shape}, got {varprob.shape}'
-        raise ValueError(msg)
-    valid = jnp.all(varprob >= 0) & jnp.any(varprob > 0)
-    varprob = error_if(varprob, ~valid, f'`{name}` must be >= 0, with at least one > 0')
-    blocked = varprob == 0
-    log_s = jnp.log(jnp.where(blocked, 1.0, varprob))
-    return jnp.where(blocked, 0, max_split), log_s
 
 
 class BCFPrediction(TypedDict):

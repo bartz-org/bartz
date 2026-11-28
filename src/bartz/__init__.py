@@ -42,6 +42,8 @@ from bartz._interface import (  # noqa: F401
     DataFrame,
     OutcomeType,
     PredictKind,
+    ScoreKind,
+    ScoreTarget,
     Series,
     SparseConfig,
 )

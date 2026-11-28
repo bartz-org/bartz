@@ -76,6 +76,7 @@ from jaxtyping import Array, Bool, Float, Float32, Int32, Key, PyTree, Real, Sha
 from numpy.testing import assert_array_less
 from pytest import CaptureFixture, FixtureRequest  # noqa: PT013
 from pytest_subtests import SubTests
+from scipy import integrate, optimize, special
 
 from bartz import Bart as OriginalBart
 from bartz import PredictKind, SparseConfig
@@ -211,6 +212,7 @@ class BartKW(NamedTuple):
 
     kw: dict[str, Any]
     x_test: Real[Array, 'p m']
+    y_test: Float32[Array, ' m'] | Float32[Array, 'k m']
     w_test: Float32[Array, ' m'] | Float32[Array, 'k m'] | None = None
 
     @property
@@ -272,6 +274,15 @@ class BartKW(NamedTuple):
             return self.w_test
         else:
             return None
+
+    def score_uses_w(self, kind: str, target: str = 'outcome') -> bool:
+        """Whether `Bart.score` uses the error scales with `kind` and `target`."""
+        if target == 'latent':
+            return False
+        elif target == 'mean' or kind in ('mse', 'rmse', 'r2', 'brier'):
+            return self.any_binary
+        else:
+            return True
 
     @property
     def p(self) -> int:
@@ -398,6 +409,7 @@ def make_kw(key: Key[Array, ''], variant: int) -> BartKW:
                     ),
                 ),
                 x_test=test.x,
+                y_test=test.y,
             )
 
         # binary regression with binary X and high p
@@ -441,6 +453,7 @@ def make_kw(key: Key[Array, ''], variant: int) -> BartKW:
                     ),
                 ),
                 x_test=test.x,
+                y_test=test.y,
             )
 
         # continuous regression with error scales and sparsity with fixed theta
@@ -484,6 +497,7 @@ def make_kw(key: Key[Array, ''], variant: int) -> BartKW:
                     ),
                 ),
                 x_test=test.x,
+                y_test=test.y,
                 w_test=test.error_scale,
             )
 
@@ -531,6 +545,7 @@ def make_kw(key: Key[Array, ''], variant: int) -> BartKW:
                     ),
                 ),
                 x_test=test.x,
+                y_test=test.y,
                 w_test=test.error_scale,
             )
 
@@ -581,6 +596,7 @@ def make_kw(key: Key[Array, ''], variant: int) -> BartKW:
                     ),
                 ),
                 x_test=test.x,
+                y_test=test.y,
                 w_test=test.error_scale,
             )
 
@@ -635,6 +651,7 @@ def make_kw(key: Key[Array, ''], variant: int) -> BartKW:
                     ),
                 ),
                 x_test=test.x,
+                y_test=test.y,
                 w_test=test.error_scale,
             )
 
@@ -661,6 +678,7 @@ def make_kw(key: Key[Array, ''], variant: int) -> BartKW:
                     num_chains=None,
                 ),
                 x_test=test.x,
+                y_test=test.y,
                 w_test=test.error_scale,
             )
 
@@ -2185,6 +2203,423 @@ def test_predict(bkw: BartKW) -> None:
         rtol=1e-5,
         reduce_rank=True,
     )
+
+
+class ScoreReference:
+    """Float64 reference implementation of `Bart.score` on the test set of `bkw`.
+
+    The arrays are in the multivariate layout, with k = 1 if univariate.
+    """
+
+    # with ndpost = 50 or 100, ndpost * (1 - level) / 2 is not an integer, so
+    # the coverage of the samples does not depend on rounding at the edges
+    level = 0.75
+
+    def __init__(self, bart: OriginalBart, bkw: BartKW) -> None:
+        self.bart = bart
+        self.bkw = bkw
+
+        to64 = lambda a: numpy.asarray(a, numpy.float64)
+        latent = to64(bart.predict(bkw.x_test, kind='latent_samples'))
+        if bkw.k is None:
+            latent = latent[:, None, :]
+        self.latent = latent
+        self.ndpost, self.k, self.m = latent.shape
+        self.binary = numpy.asarray(bkw.binary_mask).reshape(self.k)
+        self.tail = (1 - self.level) / 2
+
+        truth = to64(bkw.y_test).reshape(self.k, self.m)
+        self.y = numpy.where(self.binary[:, None], truth != 0, truth)
+        if bkw.w_test is None:
+            self.w = numpy.ones((self.k, self.m))
+        else:
+            self.w = numpy.broadcast_to(to64(bkw.w_test), (self.k, self.m))
+        prec = to64(bart._main_trace.error_cov_inv)
+        self.cov = numpy.linalg.inv(prec.reshape(self.ndpost, self.k, self.k))
+        self.sdev = (
+            numpy.sqrt(numpy.diagonal(self.cov, axis1=1, axis2=2))[:, :, None] * self.w
+        )
+        self.mean_samples = numpy.where(
+            self.binary[:, None], special.ndtr(latent / self.sdev), latent
+        )
+
+    def check(
+        self,
+        kind: str,
+        desired: Float[numpy.ndarray, '*shape'],
+        rtol: float,
+        *,
+        target: str = 'outcome',
+        truth: Float32[Array, ' m'] | Float32[Array, 'k m'] | None = None,
+    ) -> None:
+        """Compare `Bart.score` with `desired`, in the multivariate layout."""
+        bkw = self.bkw
+        truth = bkw.y_test if truth is None else truth
+        actual = self.bart.score(
+            bkw.x_test,
+            truth,
+            kind=kind,
+            target=target,
+            level=self.level if kind == 'coverage' else None,
+            error_scale=bkw.w_test if bkw.score_uses_w(kind, target) else None,
+        )
+        actual = numpy.asarray(actual, numpy.float64)
+        if bkw.k is None and not kind.endswith('_joint') and kind != 'logloss':
+            desired = desired.squeeze(1 if kind.startswith('loglik') else 0)
+        assert actual.shape == desired.shape
+        nan = numpy.isnan(desired)
+        assert_array_equal(numpy.isnan(actual), nan)
+        assert_close_matrices(
+            numpy.where(nan, 0.0, actual),
+            numpy.where(nan, 0.0, desired),
+            rtol=rtol,
+            reduce_rank=True,
+        )
+
+    def loglik_joint(self) -> Float[numpy.ndarray, 'ndpost m']:
+        """Log likelihood with the covariance of the continuous components."""
+        # continuous components
+        cont = ~self.binary
+        resid = (self.y - self.latent)[:, cont, :].transpose(0, 2, 1)  # (S, m, kc)
+        wc = self.w[cont, :].T  # (m, kc)
+        cov = self.cov[:, cont][:, :, cont][:, None, :, :]
+        cov = cov * wc[None, :, :, None] * wc[None, :, None, :]  # (S, m, kc, kc)
+        _, logdet = numpy.linalg.slogdet(cov)
+        solved = numpy.linalg.solve(cov, resid[..., None])[..., 0]
+        quad = numpy.einsum('smj,smj->sm', resid, solved)
+        normal = -0.5 * (cont.sum() * numpy.log(2 * numpy.pi) + logdet + quad)
+
+        # binary components
+        z = (2 * self.y - 1) * self.latent / self.sdev
+        probit = special.log_ndtr(z)[:, self.binary, :].sum(1)
+
+        return normal + probit
+
+    def loglik_marginal(self) -> Float[numpy.ndarray, 'ndpost k m']:
+        """Log likelihood of each component under its marginal distribution."""
+        z = (self.y - self.latent) / self.sdev
+        normal = -0.5 * (numpy.log(2 * numpy.pi) + numpy.square(z))
+        normal -= numpy.log(self.sdev)
+        probit = special.log_ndtr((2 * self.y - 1) * self.latent / self.sdev)
+        return numpy.where(self.binary[:, None], probit, normal)
+
+    def lpd(
+        self, loglik: Float[numpy.ndarray, ' ndpost *shape']
+    ) -> Float[numpy.ndarray, '*shape']:
+        """Log predictive density."""
+        return special.logsumexp(loglik, axis=0) - numpy.log(self.ndpost)
+
+    def mean_logloss(self) -> Float[numpy.ndarray, '']:
+        """Log loss of the predicted probabilities, for univariate binary outcomes."""
+        bkw = self.bkw
+        p = self.bart.predict(bkw.x_test, kind='mean', error_scale=bkw.w_test)
+        p = numpy.asarray(p, numpy.float64)
+        y = self.y.squeeze(0)
+        return -numpy.mean(y * numpy.log(p) + (1 - y) * numpy.log1p(-p))
+
+    def mse(self) -> Float[numpy.ndarray, ' k']:
+        """Mean squared error."""
+        return self.sq_err().mean(-1)
+
+    def sq_err(self) -> Float[numpy.ndarray, 'k m']:
+        """Squared error of the posterior mean."""
+        return numpy.square(self.y - self.mean_samples.mean(0))
+
+    def cdf(self, j: int, i: int, t: float) -> float:
+        """Posterior predictive cdf of component `j` at point `i`."""
+        loc = self.latent[:, j, i]
+        scale = self.sdev[:, j, i]
+        return special.ndtr((t - loc) / scale).mean()
+
+    def bounds(self, j: int, i: int) -> tuple[float, float]:
+        """Interval out of which the predictive distribution is negligible."""
+        loc = self.latent[:, j, i]
+        scale = self.sdev[:, j, i]
+        pad = 40 * scale.max()
+        y = self.y[j, i]
+        return min(loc.min(), y) - pad, max(loc.max(), y) + pad
+
+    def crps_at(self, j: int, i: int) -> float:
+        """CRPS by quadrature of ``integral dt (F(t) - [t >= y])^2``."""
+        lo, hi = self.bounds(j, i)
+        y = self.y[j, i]
+        cdf = partial(self.cdf, j, i)
+        left, _ = integrate.quad(lambda t: cdf(t) ** 2, lo, y, limit=200)
+        right, _ = integrate.quad(lambda t: (1 - cdf(t)) ** 2, y, hi, limit=200)
+        return left + right
+
+    def crps(self) -> Float[numpy.ndarray, ' k']:
+        """CRPS, equal to the squared error on binary components."""
+        out = self.sq_err()
+        for j in numpy.flatnonzero(~self.binary).tolist():
+            for i in range(self.m):
+                out[j, i] = self.crps_at(j, i)
+        return out.mean(-1)
+
+    def pit(self) -> Float[numpy.ndarray, 'k m']:
+        """Probability integral transform."""
+        pit = special.ndtr((self.y - self.latent) / self.sdev).mean(0)
+        return numpy.where(self.binary[:, None], numpy.nan, pit)
+
+    def quantile(self, j: int, i: int, p: float) -> float:
+        """Posterior predictive quantile of component `j` at point `i`."""
+        lo, hi = self.bounds(j, i)
+        return optimize.brentq(lambda t: self.cdf(j, i, t) - p, lo, hi, xtol=1e-12)
+
+    def coverage(self) -> Float[numpy.ndarray, ' k']:
+        """Coverage by root-finding the quantiles of the predictive distribution."""
+        covered = numpy.zeros((self.k, self.m), bool)
+        for j in numpy.flatnonzero(~self.binary).tolist():
+            for i in range(self.m):
+                q_lo = self.quantile(j, i, self.tail)
+                q_hi = self.quantile(j, i, 1 - self.tail)
+                covered[j, i] = q_lo <= self.y[j, i] <= q_hi
+        return numpy.where(self.binary, numpy.nan, covered.mean(-1))
+
+    def sample_scores(
+        self, samples: Float[numpy.ndarray, 'ndpost k m'], key: Key[Array, '']
+    ) -> tuple[
+        Float32[Array, ' m'] | Float32[Array, 'k m'],
+        dict[str, tuple[Float[numpy.ndarray, '*shape'], float]],
+    ]:
+        """Compute the scores of `samples` against truths spread around them.
+
+        Return the truths, and the scores with their tolerances.
+        """
+        # made-up truths rather than those of the DGP, to control their
+        # spread such that some are covered and some not
+        noise = random.normal(key, (self.k, self.m))
+        truth = jnp.asarray(samples.mean(0) + 1.5 * samples.std(0) * noise)
+        truth = truth.astype(jnp.float32).reshape(self.bkw.y_test.shape)
+        t = numpy.asarray(truth, numpy.float64).reshape(self.k, self.m)
+
+        mse = numpy.square(t - samples.mean(0)).mean(-1)
+        pairs = numpy.abs(samples[:, None] - samples[None, :]).mean((0, 1))
+        crps = numpy.abs(samples - t).mean(0) - pairs / 2
+
+        # at least ``tail`` of the samples on each side of the truth
+        xs = numpy.sort(samples, axis=0)
+        a = math.ceil(self.ndpost * self.tail)
+        coverage = ((t > xs[a - 1]) & (t < xs[self.ndpost - a])).mean(-1)
+        assert numpy.all((coverage > 0) & (coverage < 1))
+
+        scores = dict(
+            mse=(mse, 1e-5),
+            rmse=(numpy.sqrt(mse), 1e-5),
+            r2=(1 - mse / numpy.var(t, axis=-1), 1e-5),
+            crps=(crps.mean(-1), 1e-5),
+            pit=((samples <= t).mean(0), 1e-6),
+            coverage=(coverage, 1e-6),
+        )
+        return truth, scores
+
+
+def inapplicable_score_kinds(bkw: BartKW) -> list[tuple[str, str]]:
+    """List the kinds `Bart.score` rejects on the outcome types of `bkw`.
+
+    Pair each kind with a regex for the error message.
+    """
+    out = []
+    if not bkw.any_binary:
+        out.append(('brier', r'requires binary'))
+    if bkw.k is None:
+        if not bkw.all_binary:
+            out.append(('logloss', r'requires a binary outcome'))
+    else:
+        out += [
+            ('loglik', r"use kind='loglik_joint' or 'loglik_marginal'"),
+            ('lpd', r"use kind='lpd_joint' or 'lpd_marginal'"),
+            ('mlpd', r"use kind='mlpd_joint' or 'mlpd_marginal'"),
+            ('logloss', r"the negative of kind='mlpd_joint' or 'mlpd_marginal'"),
+        ]
+    if bkw.all_binary:
+        out += [('pit', r'requires continuous'), ('coverage', r'requires continuous')]
+    return out
+
+
+class TestScore:
+    """Tests of `Bart.score`."""
+
+    def test_density(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Check the density kinds against a float64 reference."""
+        bart = Bart(**bkw.kw)
+        ref = ScoreReference(bart, bkw)
+        variants = {'_joint': ref.loglik_joint(), '_marginal': ref.loglik_marginal()}
+        if bkw.k is None:
+            variants[''] = variants['_marginal']
+
+        for suffix, loglik in variants.items():
+            lpd = ref.lpd(loglik)
+            with subtests.test(f'loglik{suffix}'):
+                ref.check(f'loglik{suffix}', loglik, 1e-5)
+            with subtests.test(f'lpd{suffix}'):
+                ref.check(f'lpd{suffix}', lpd, 1e-5)
+            with subtests.test(f'mlpd{suffix}'):
+                ref.check(f'mlpd{suffix}', lpd.mean(-1), 1e-5)
+
+        if bkw.k is None and bkw.all_binary:
+            mlpd = ref.lpd(variants['']).mean()
+            with subtests.test('logloss'):
+                ref.check('logloss', -mlpd, 1e-5)
+            with subtests.test('logloss is the log loss of the mean'):
+                ref.check('logloss', ref.mean_logloss(), 1e-5)
+
+    def test_outcome(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Check non-density kinds on the outcome against a float64 reference."""
+        bart = Bart(**bkw.kw)
+        ref = ScoreReference(bart, bkw)
+        mse = ref.mse()
+
+        with subtests.test('mse'):
+            ref.check('mse', mse, 1e-5)
+        with subtests.test('rmse'):
+            ref.check('rmse', numpy.sqrt(mse), 1e-5)
+        with subtests.test('r2'):
+            ref.check('r2', 1 - mse / numpy.var(ref.y, axis=-1), 1e-5)
+        if bkw.any_binary:
+            with subtests.test('brier'):
+                ref.check('brier', numpy.where(ref.binary, mse, numpy.nan), 1e-5)
+        with subtests.test('crps'):
+            ref.check('crps', ref.crps(), 1e-4)
+        if not bkw.all_binary:
+            with subtests.test('pit'):
+                ref.check('pit', ref.pit(), 1e-5)
+            with subtests.test('coverage'):
+                ref.check('coverage', ref.coverage(), 1e-6)
+
+    @pytest.mark.parametrize('target', ['mean', 'latent'])
+    def test_samples(
+        self, bkw: BartKW, target: str, keys: split, subtests: SubTests
+    ) -> None:
+        """Check the kinds on the mean or latent against a float64 reference."""
+        bart = Bart(**bkw.kw)
+        ref = ScoreReference(bart, bkw)
+        samples = ref.mean_samples if target == 'mean' else ref.latent
+        truth, scores = ref.sample_scores(samples, keys.pop())
+        for kind, (desired, rtol) in scores.items():
+            with subtests.test(kind):
+                ref.check(kind, desired, rtol, target=target, truth=truth)
+
+    def test_train(self, bkw: BartKW) -> None:
+        """Scoring on 'train' matches scoring on the training predictors as new data."""
+        kw = bkw.kw
+        bart = Bart(**kw)
+        rtol = condp(bart._mcmc_state.forest.leaf_tree, 1e-4, 1e-3)
+        for kind, target in [
+            ('mlpd_joint', 'outcome'),
+            ('mse', 'outcome'),
+            ('crps', 'outcome'),
+            ('crps', 'mean'),
+        ]:
+            uses_w = bkw.score_uses_w(kind, target)
+            error_scale = kw.get('error_scale') if uses_w else None
+            assert_close_matrices(
+                bart.score('train', kw['y_train'], kind=kind, target=target),
+                bart.score(
+                    kw['x_train'],
+                    kw['y_train'],
+                    kind=kind,
+                    target=target,
+                    error_scale=error_scale,
+                ),
+                rtol=rtol,
+            )
+
+    def test_errors(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Check the errors on invalid arguments other than `error_scale`."""
+        bart = Bart(**bkw.kw)
+        x, y, w = bkw.x_test, bkw.y_test, bkw.w_test
+
+        with subtests.test('kind not applicable to the outcome types'):
+            for kind, match in inapplicable_score_kinds(bkw):
+                level = 0.9 if kind == 'coverage' else None
+                with pytest.raises(ValueError, match=rf"kind='{kind}'.* {match}"):
+                    bart.score(x, y, kind=kind, level=level, error_scale=w)
+
+        with subtests.test('target not applicable to the kind'):
+            kinds = ['loglik_marginal', 'lpd_joint', 'mlpd_joint']
+            if bkw.any_binary:
+                kinds.append('brier')
+            for kind in kinds:
+                for target in ('mean', 'latent'):
+                    with pytest.raises(ValueError, match=r"requires target='outcome'"):
+                        bart.score(x, y, kind=kind, target=target)
+
+        with subtests.test('level required'):
+            targets = ['mean', 'latent']
+            if not bkw.all_binary:
+                targets.append('outcome')
+            for target in targets:
+                with pytest.raises(
+                    ValueError, match=r"kind='coverage' requires `level`"
+                ):
+                    bart.score(x, y, kind='coverage', target=target)
+
+        with (
+            subtests.test('level not used'),
+            pytest.raises(ValueError, match=r'`level` must be `None`'),
+        ):
+            bart.score(x, y, kind='mlpd_joint', level=0.9, error_scale=w)
+
+        *_, m = y.shape
+        with subtests.test('truth shape mismatch'), jaxtyping_disabled():
+            with pytest.raises(ValueError, match=r'`truth` has shape'):
+                bart.score(x, y[..., :-1], kind='mlpd_joint', error_scale=w)
+            wrong_k = jnp.stack([y, y]).reshape(-1, m)
+            with pytest.raises(ValueError, match=r'`truth` has shape'):
+                bart.score(x, wrong_k, kind='mlpd_joint', error_scale=w)
+
+    def test_error_scale_errors(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Check the errors on invalid `error_scale`."""
+        bart = Bart(**bkw.kw)
+        x, y, w = bkw.x_test, bkw.y_test, bkw.w_test
+        *_, m = y.shape
+
+        if w is None:
+            with (
+                subtests.test('error_scale not allowed'),
+                pytest.raises(ValueError, match=r'fit without `error_scale`'),
+            ):
+                bart.score(x, y, kind='mlpd_joint', error_scale=jnp.ones(m))
+        else:
+            with (
+                subtests.test('error_scale required'),
+                pytest.raises(ValueError, match=r'is required because'),
+            ):
+                bart.score(x, y, kind='mlpd_joint')
+
+            with subtests.test('error_scale not used'):
+                unused = [
+                    (kind, target)
+                    for kind in ('mse', 'rmse', 'r2', 'crps', 'pit', 'coverage')
+                    for target in ('outcome', 'mean', 'latent')
+                    if not bkw.score_uses_w(kind, target)
+                ]
+                assert unused
+                for kind, target in unused:
+                    level = 0.9 if kind == 'coverage' else None
+                    with pytest.raises(ValueError, match=r'does not depend on it'):
+                        bart.score(
+                            x, y, kind=kind, target=target, level=level, error_scale=w
+                        )
+
+            with (
+                subtests.test('error_scale length mismatch'),
+                jaxtyping_disabled(),
+                pytest.raises(ValueError, match=r'`error_scale` has'),
+            ):
+                bart.score(x, y, kind='mlpd_joint', error_scale=w[..., :-1])
+
+            with (
+                subtests.test('error_scale with train'),
+                pytest.raises(ValueError, match=r"must be `None` when x_test='train'"),
+            ):
+                bart.score(
+                    'train',
+                    bkw.kw['y_train'],
+                    kind='mlpd_joint',
+                    error_scale=bkw.kw['error_scale'],
+                )
 
 
 @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)

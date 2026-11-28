@@ -37,6 +37,8 @@ High-level interface
     bartz.Bart
     bartz.SparseConfig
     bartz.PredictKind
+    bartz.ScoreKind
+    bartz.ScoreTarget
     bartz.DataFrame
     bartz.Series
 

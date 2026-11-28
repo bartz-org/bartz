@@ -26,6 +26,7 @@
 
 import pickle
 from collections.abc import Collection, Hashable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from enum import Enum
 from functools import cached_property
@@ -41,8 +42,9 @@ import jax
 import jax.numpy as jnp
 from equinox import Module, error_if, field, tree_at
 from jax import Device, debug_nans, device_put, lax, make_mesh, random, tree, vmap
-from jax.nn import softmax
-from jax.scipy.special import ndtr, ndtri
+from jax.nn import logmeanexp, softmax
+from jax.scipy.special import log_ndtr, ndtr, ndtri
+from jax.scipy.stats import norm
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from jax.typing import DTypeLike
 from jaxtyping import Array, Bool, Float, Float32, Int32, Key, Real, Shaped, UInt
@@ -93,7 +95,7 @@ from bartz.mcmcstep._state import (
     leaf_partition_spec,
     outcome_target,
 )
-from bartz.mcmcstep._step import count_selectable
+from bartz.mcmcstep._step import _logdet_from_chol, count_selectable
 from bartz.npz import serializable
 from bartz.npz._npz import check_class, load_npz, save_npz
 from bartz.prepcovars import Binner, BinnerFactory, UniqueQuantileBinner
@@ -121,6 +123,259 @@ class PredictKind(Enum):
     latent_samples = 'latent_samples'
     """Raw sum-of-trees values, shape ``(num_chains * n_save, m)`` (or
     ``(num_chains * n_save, k, m)``)."""
+
+
+class ScoreKind(Enum):
+    R"""Kind of score computed by `Bart.score`.
+
+    The shapes are for multivariate outcomes with ``k`` components, at ``m``
+    test points, with ``ndpost = num_chains * n_save`` posterior samples. For
+    univariate outcomes, drop the ``k`` axis. The kinds ``loglik``, ``lpd``,
+    ``mlpd``, and ``logloss`` are available only for univariate outcomes, use
+    their ``_joint`` or ``_marginal`` variants for multivariate outcomes. The
+    kinds based on the density of the outcome (``loglik*``, ``lpd*``,
+    ``mlpd*``, ``logloss``) and ``brier`` require ``target='outcome'``.
+
+    In the formulas, :math:`s = 1, \ldots, S` indexes the posterior samples,
+    :math:`i = 1, \ldots, m` the test points, and :math:`j = 1, \ldots, k`
+    the outcome components (dropped if univariate). :math:`y_{ji}` is
+    `truth`, :math:`p_s` the density of the outcome given the parameters in
+    sample :math:`s` (the probability for binary components),
+    :math:`F_{ji}` the cumulative distribution function of the posterior of
+    the `target` (the posterior predictive for the outcome), and
+    :math:`[\cdot]` is 1 if the condition holds and 0 otherwise. The
+    expectations over the posterior are exact averages over the samples.
+    """
+
+    loglik = 'loglik'
+    R"""Range (-∞, ∞), or (-∞, 0] for a binary outcome, higher is better, shape
+    ``(ndpost, m)``. Univariate only.
+
+    Log likelihood of each test point under each posterior sample.
+
+    .. math::
+        \log p_s(y_i)
+    """
+
+    loglik_joint = 'loglik_joint'
+    R"""Range (-∞, ∞), or (-∞, 0] if all outcome components are binary, higher
+    is better, shape
+    ``(ndpost, m)``.
+
+    `ScoreKind.loglik` with the density joint across the outcome components.
+
+    .. math::
+        \log p_s(y_{1i}, \ldots, y_{ki})
+    """
+
+    loglik_marginal = 'loglik_marginal'
+    R"""Range (-∞, ∞), or (-∞, 0] on binary components, higher is better,
+    shape ``(ndpost, k, m)``.
+
+    `ScoreKind.loglik` with the marginal density of each outcome component.
+    The marginalization is over the other components, given the parameters,
+    so this is not the marginal likelihood of Bayesian model comparison.
+
+    .. math::
+        \log p_s(y_{ji})
+    """
+
+    lpd = 'lpd'
+    R"""Range (-∞, ∞), or (-∞, 0] for a binary outcome, higher is better, shape
+    ``(m,)``. Univariate only.
+
+    Log predictive density of each test point, i.e., the log of the posterior
+    mean of the likelihood.
+
+    .. math::
+        \log \frac1S \sum_{s=1}^S p_s(y_i)
+    """
+
+    lpd_joint = 'lpd_joint'
+    R"""Range (-∞, ∞), or (-∞, 0] if all outcome components are binary, higher
+    is better, shape
+    ``(m,)``.
+
+    `ScoreKind.lpd` with the density joint across the outcome components.
+
+    .. math::
+        \log \frac1S \sum_{s=1}^S p_s(y_{1i}, \ldots, y_{ki})
+    """
+
+    lpd_marginal = 'lpd_marginal'
+    R"""Range (-∞, ∞), or (-∞, 0] on binary components, higher is better,
+    shape ``(k, m)``.
+
+    `ScoreKind.lpd` with the marginal density of each outcome component, see
+    `ScoreKind.loglik_marginal`.
+
+    .. math::
+        \log \frac1S \sum_{s=1}^S p_s(y_{ji})
+    """
+
+    mlpd = 'mlpd'
+    R"""Range (-∞, ∞), or (-∞, 0] for a binary outcome, higher is better,
+    scalar. Univariate only.
+
+    Mean log predictive density, the average of `ScoreKind.lpd` over the test
+    points.
+
+    .. math::
+        \frac1m \sum_{i=1}^m \log \frac1S \sum_{s=1}^S p_s(y_i)
+    """
+
+    mlpd_joint = 'mlpd_joint'
+    R"""Range (-∞, ∞), or (-∞, 0] if all outcome components are binary, higher
+    is better, scalar.
+
+    Average of `ScoreKind.lpd_joint` over the test points.
+
+    .. math::
+        \frac1m \sum_{i=1}^m \log \frac1S \sum_{s=1}^S
+        p_s(y_{1i}, \ldots, y_{ki})
+    """
+
+    mlpd_marginal = 'mlpd_marginal'
+    R"""Range (-∞, ∞), or (-∞, 0] on binary components, higher is better,
+    shape ``(k,)``.
+
+    Average of `ScoreKind.lpd_marginal` over the test points.
+
+    .. math::
+        \frac1m \sum_{i=1}^m \log \frac1S \sum_{s=1}^S p_s(y_{ji})
+    """
+
+    logloss = 'logloss'
+    R"""Range [0, ∞), lower is better, scalar. Univariate binary only.
+
+    Log loss, or cross-entropy, of the predicted probabilities
+    ``predict(kind='mean')``. It's the negative of `ScoreKind.mlpd`.
+
+    .. math::
+        -\frac1m \sum_{i=1}^m
+        \left(y_i \log \hat p_i + (1 - y_i) \log(1 - \hat p_i)\right),
+        \qquad \hat p_i = \frac1S \sum_{s=1}^S p_s(y_i = 1)
+    """
+
+    mse = 'mse'
+    R"""Range [0, ∞), lower is better, shape ``(k,)``.
+
+    Mean squared error of the posterior mean of the `target`, which is
+    ``predict(kind='mean')`` with ``target='outcome'`` or ``'mean'``.
+
+    .. math::
+        \frac1m \sum_{i=1}^m \left(y_{ji} - \hat y_{ji}\right)^2,
+        \qquad \hat y_{ji} = \int t \,\mathrm dF_{ji}(t)
+    """
+
+    rmse = 'rmse'
+    R"""Range [0, ∞), lower is better, shape ``(k,)``.
+
+    Square root of `ScoreKind.mse`.
+
+    .. math::
+        \sqrt{\frac1m \sum_{i=1}^m \left(y_{ji} - \hat y_{ji}\right)^2}
+    """
+
+    r2 = 'r2'
+    R"""Range (-∞, 1], higher is better, shape ``(k,)``.
+
+    Coefficient of determination, the fraction of the variance of `truth`
+    across the test points explained by the posterior mean of the `target`,
+    with :math:`\hat y_{ji}` as in `ScoreKind.mse`.
+
+    .. math::
+        1 - \frac{\sum_{i=1}^m (y_{ji} - \hat y_{ji})^2}
+        {\sum_{i=1}^m (y_{ji} - \bar y_j)^2},
+        \qquad \bar y_j = \frac1m \sum_{i=1}^m y_{ji}
+    """
+
+    brier = 'brier'
+    R"""Range [0, 1], lower is better, shape ``(k,)``, NaN on continuous
+    components.
+
+    Brier score, the `ScoreKind.mse` of the predicted probabilities of the
+    binary components.
+
+    .. math::
+        \frac1m \sum_{i=1}^m \left(y_{ji} - \hat p_{ji}\right)^2,
+        \qquad \hat p_{ji} = \frac1S \sum_{s=1}^S p_s(y_{ji} = 1)
+    """
+
+    crps = 'crps'
+    R"""Range [0, ∞), lower is better, shape ``(k,)``.
+
+    Continuous ranked probability score, the integrated squared difference
+    between the cumulative distribution function of the posterior of the
+    `target` and a step at `truth`, averaged over the test points. With
+    ``target='outcome'``, it equals `ScoreKind.brier` on binary components,
+    and its cost is quadratic in the number of posterior samples.
+
+    .. math::
+        \frac1m \sum_{i=1}^m \int_{-\infty}^\infty \mathrm dt
+        \left(F_{ji}(t) - [t \ge y_{ji}]\right)^2
+    """
+
+    pit = 'pit'
+    R"""Range [0, 1], ideally uniform across the test points, shape ``(k, m)``,
+    NaN on binary components with ``target='outcome'``.
+
+    Probability integral transform, the cumulative distribution function of
+    the posterior of the `target` evaluated at `truth`. If the posterior is
+    calibrated, it's uniformly distributed across the test points.
+
+    .. math::
+        F_{ji}(y_{ji})
+    """
+
+    coverage = 'coverage'
+    R"""Range [0, 1], ideally equal to `level`, shape ``(k,)``, NaN on binary
+    components with ``target='outcome'``.
+
+    Fraction of test points where `truth` lies in the equal-tailed interval
+    of the posterior of the `target` with probability `level`, i.e., where at
+    least ``(1 - level) / 2`` of the distribution is on each side of `truth`.
+
+    .. math::
+        \frac1m \sum_{i=1}^m \left[
+        \min\left(F_{ji}(y_{ji}^-), 1 - F_{ji}(y_{ji})\right)
+        \ge \frac{1 - \mathtt{level}}2 \right]
+    """
+
+
+class ScoreTarget(Enum):
+    """Quantity scored by `Bart.score`, of which `truth` is the true value."""
+
+    outcome = 'outcome'
+    """The outcome, with its posterior predictive distribution, the
+    distribution of `PredictKind.outcome_samples`. On binary components,
+    `truth` is cast to boolean like `y_train`."""
+
+    mean = 'mean'
+    """The conditional mean of the outcome, which is the probability of 1 on
+    binary components, with the empirical distribution of
+    `PredictKind.mean_samples`."""
+
+    latent = 'latent'
+    """The latent sum of trees, with the empirical distribution of
+    `PredictKind.latent_samples`."""
+
+
+# groups of score kinds
+DENSITY_KINDS = (
+    ScoreKind.loglik,
+    ScoreKind.loglik_joint,
+    ScoreKind.loglik_marginal,
+    ScoreKind.lpd,
+    ScoreKind.lpd_joint,
+    ScoreKind.lpd_marginal,
+    ScoreKind.mlpd,
+    ScoreKind.mlpd_joint,
+    ScoreKind.mlpd_marginal,
+    ScoreKind.logloss,
+)
+JOINT_KINDS = (ScoreKind.loglik_joint, ScoreKind.lpd_joint, ScoreKind.mlpd_joint)
+UNIVARIATE_KINDS = (ScoreKind.loglik, ScoreKind.lpd, ScoreKind.mlpd, ScoreKind.logloss)
 
 
 @runtime_checkable
@@ -588,7 +843,7 @@ class Bart(Module):
     @forbid_x64
     def predict(
         self,
-        x_test: Real[ArrayLike, 'p m'] | DataFrame | str,
+        x_test: Real[ArrayLike, 'p m'] | DataFrame | Literal['train'],
         *,
         kind: PredictKind | str = 'mean',
         key: Key[Array, ''] | None = None,
@@ -650,7 +905,9 @@ class Bart(Module):
         if kind is PredictKind.outcome_samples and key is None:
             msg = '`key` not specified'
             raise ValueError(msg)
-        error_scale = self._process_error_scale_test(x_test, kind, error_scale)
+        error_scale = self._process_error_scale_test(
+            x_test, error_scale, basis=kind, setting=f'kind={kind.value!r}'
+        )
         x_test_is_train = isinstance(x_test, str) and x_test == 'train'
 
         # use the predictions precomputed during the MCMC, if available
@@ -691,6 +948,169 @@ class Bart(Module):
         raise_if_nan(x_test_has_nan)
 
         return out
+
+    @forbid_x64
+    def score(
+        self,
+        x_test: Real[ArrayLike, 'p m'] | DataFrame | Literal['train'],
+        truth: Float32[ArrayLike, ' m']
+        | Float32[ArrayLike, 'k m']
+        | Series
+        | DataFrame,
+        *,
+        kind: ScoreKind | str,
+        target: ScoreTarget | str = 'outcome',
+        level: FloatLike | None = None,
+        error_scale: Float[ArrayLike, ' m']
+        | Float[ArrayLike, 'k m']
+        | Series
+        | DataFrame
+        | None = None,
+    ) -> (
+        Float32[Array, '']
+        | Float32[Array, ' k']
+        | Float32[Array, ' m']
+        | Float32[Array, 'k m']
+        | Float32[Array, 'ndpost m']
+        | Float32[Array, 'ndpost k m']
+    ):
+        """
+        Score the predictions at `x_test` against `truth`.
+
+        Parameters
+        ----------
+        x_test
+            The test predictors, or the string ``'train'`` to score on the
+            training data.
+        truth
+            The true values of `target` at the test points, in the same format
+            as `y_train`. Missing values are not supported.
+        kind
+            The score to compute. See `ScoreKind` for details.
+        target
+            The quantity to score. See `ScoreTarget` for details.
+        level
+            The probability of the intervals with ``kind='coverage'``.
+            Required with it, and must be `None` with the other kinds.
+        error_scale
+            Per-observation error scale, in the same format as in `predict`.
+            Used with ``target='outcome'``, except by ``'mse'``, ``'rmse'``,
+            and ``'r2'`` if no outcome component is binary, and with
+            ``target='mean'`` if some outcome component is binary. Required
+            when used, if the model was fit with `error_scale` and ``x_test``
+            is new data, otherwise must be `None`.
+
+        Returns
+        -------
+        The score in the format of `kind`.
+
+        Raises
+        ------
+        ValueError
+            If `kind` does not apply to the outcome types of the model or to
+            `target`, if `truth` or `error_scale` do not match the test points
+            or the outcome components, or if `level` or `error_scale` are
+            specified when they should be `None` or vice versa. Also, in the
+            cases listed in `predict`.
+        """
+        kind = ScoreKind(kind)
+        target = ScoreTarget(target)
+        self._check_score_args(kind, target, level)
+
+        # `predict` processes and validates x_test
+        latent = self.predict(x_test, kind=PredictKind.latent_samples)
+        _, *test_shape = latent.shape
+        *_, m = test_shape
+
+        # parse `error_scale`
+        error_scale = self._process_error_scale_test(
+            x_test,
+            error_scale,
+            basis=score_basis(kind, target),
+            setting=f'kind={kind.value!r} and target={target.value!r}',
+        )
+        if error_scale is not None and error_scale.shape[-1] != m:
+            msg = (
+                f'`error_scale` has {error_scale.shape[-1]} datapoints, but'
+                f' `x_test` has {m}.'
+            )
+            raise ValueError(msg)
+
+        # parse `truth`
+        truth = _process_response_input(truth)
+        if truth.shape != tuple(test_shape):
+            msg = f'`truth` has shape {truth.shape}, expected {tuple(test_shape)}.'
+            raise ValueError(msg)
+
+        # place the new test data on the devices of the model. With 'train',
+        # `error_scale` is the array of the model, already in place, which
+        # must not be donated.
+        truth = self._device_put_test_array(truth)
+        x_test_is_train = isinstance(x_test, str) and x_test == 'train'
+        if error_scale is not None and not x_test_is_train:
+            error_scale = self._device_put_test_array(error_scale)
+
+        # some kinds fill with NaN the components they do not apply to. jax
+        # checks the outputs of the jitted call, so this can't be pushed inside.
+        nan_filled = kind is ScoreKind.brier or (
+            target is ScoreTarget.outcome
+            and kind in (ScoreKind.pit, ScoreKind.coverage)
+        )
+        with debug_nans(False) if nan_filled else nullcontext():
+            return score(
+                latent,
+                self._main_trace.error_cov_inv,
+                truth,
+                error_scale=error_scale,
+                binary_indices=self._mcmc_state.binary_indices,
+                has_binary=self._mcmc_state.z is not None,
+                kind=kind,
+                target=target,
+                level=level,
+            )
+
+    def _check_score_args(
+        self, kind: ScoreKind, target: ScoreTarget, level: FloatLike | None
+    ) -> None:
+        """Raise if `kind` does not apply to the model or `target`, or `level` to `kind`."""
+        has_binary = self._mcmc_state.z is not None
+        all_binary = has_binary and self._mcmc_state.binary_indices is None
+        univariate = self._mcmc_state.y.ndim == 1
+        outcome = target is ScoreTarget.outcome
+
+        if kind in UNIVARIATE_KINDS and not univariate:
+            if kind is ScoreKind.logloss:
+                alternatives = "the negative of kind='mlpd_joint' or 'mlpd_marginal'"
+            else:
+                alternatives = f"kind='{kind.value}_joint' or '{kind.value}_marginal'"
+            msg = (
+                f'kind={kind.value!r} is ambiguous with multivariate outcomes,'
+                f' use {alternatives}'
+            )
+            raise ValueError(msg)
+        if kind is ScoreKind.logloss and not all_binary:
+            msg = "kind='logloss' requires a binary outcome"
+            raise ValueError(msg)
+        if kind is ScoreKind.brier and not has_binary:
+            msg = "kind='brier' requires binary outcome components"
+            raise ValueError(msg)
+        if (kind in DENSITY_KINDS or kind is ScoreKind.brier) and not outcome:
+            msg = f"kind={kind.value!r} requires target='outcome'"
+            raise ValueError(msg)
+        if kind in (ScoreKind.pit, ScoreKind.coverage) and outcome and all_binary:
+            msg = (
+                f"kind={kind.value!r} with target='outcome' requires continuous"
+                ' outcome components'
+            )
+            raise ValueError(msg)
+
+        coverage = kind is ScoreKind.coverage
+        if coverage and level is None:
+            msg = "kind='coverage' requires `level`"
+            raise ValueError(msg)
+        if not coverage and level is not None:
+            msg = f'`level` must be `None` because kind={kind.value!r} does not use it'
+            raise ValueError(msg)
 
     def _drop_device_info(self) -> 'Bart':
         """Return a copy of the model without device placement metadata.
@@ -972,24 +1392,29 @@ class Bart(Module):
 
     def _process_error_scale_test(
         self,
-        x_test: Real[ArrayLike, 'p m'] | DataFrame | str,
-        kind: PredictKind,
+        x_test: Real[ArrayLike, 'p m'] | DataFrame | Literal['train'],
         error_scale: Float[ArrayLike, ' m']
         | Float[ArrayLike, 'k m']
         | Series
         | DataFrame
         | None,
+        *,
+        basis: PredictKind,
+        setting: str,
     ) -> Float32[Array, ' m'] | Float32[Array, 'k m'] | None:
-        """Validate and resolve the error scales for prediction.
+        """Validate and resolve the error scales for prediction or scoring.
 
         Parameters
         ----------
         x_test
             The raw (not yet processed) test predictors, or ``'train'``.
-        kind
-            The prediction kind.
         error_scale
             User-provided per-observation error scale, or `None`.
+        basis
+            The kind of predictions the computation is based on.
+        setting
+            Description of the arguments that determine `basis`, for error
+            messages.
 
         Returns
         -------
@@ -1004,22 +1429,27 @@ class Bart(Module):
         x_test_is_train = isinstance(x_test, str) and x_test == 'train'
         train_error_scale = self._mcmc_state.error_scale
         has_train_error_scale = train_error_scale is not None
-        is_binary = self._mcmc_state.z is not None
         # the error scales enter the outcome samples of any outcome type, and
         # also the mean of binary outcomes, since P(y=1) = Phi(latent / scale)
-        needs_error_scale = has_train_error_scale and (
-            kind is PredictKind.outcome_samples
-            or (is_binary and kind in (PredictKind.mean, PredictKind.mean_samples))
+        uses_error_scale = basis is PredictKind.outcome_samples or (
+            self._mcmc_state.z is not None
+            and basis in (PredictKind.mean, PredictKind.mean_samples)
         )
 
-        if not needs_error_scale:
+        if not has_train_error_scale or not uses_error_scale:
             if error_scale is not None:
-                msg = (
-                    '`error_scale` must be `None` in this configuration (error'
-                    " scales are used with kind='outcome_samples', and with"
-                    " kind='mean' or 'mean_samples' for binary outcomes, and"
-                    ' only when the model was fit with `error_scale`)'
-                )
+                if has_train_error_scale:
+                    msg = (
+                        f'`error_scale` must be `None` with {setting}, because'
+                        ' the result does not depend on it (the error scales'
+                        ' enter the distribution of the outcome, and the mean'
+                        ' of binary outcomes)'
+                    )
+                else:
+                    msg = (
+                        '`error_scale` must be `None` because the model was fit'
+                        ' without `error_scale`'
+                    )
                 raise ValueError(msg)
             return None
 
@@ -1040,7 +1470,7 @@ class Bart(Module):
             )
             raise ValueError(msg)
         error_scale_test = _process_response_input(error_scale)
-        assert train_error_scale is not None  # implied by needs_error_scale
+        assert train_error_scale is not None  # checked above
         # the per-observation axis is checked separately, against x_test
         if error_scale_test.shape[:-1] != train_error_scale.shape[:-1]:
             msg = (
@@ -1054,7 +1484,7 @@ class Bart(Module):
 
     def _process_x_test(
         self,
-        x_test: Real[ArrayLike, 'p m'] | DataFrame | str,
+        x_test: Real[ArrayLike, 'p m'] | DataFrame | Literal['train'],
         error_scale: Float32[Array, ' m'] | Float32[Array, 'k m'] | None,
     ) -> tuple[UInt[Array, 'p m'], Bool[Array, ''] | None]:
         """Convert x_test to binned format suitable for prediction.
@@ -1084,28 +1514,31 @@ class Bart(Module):
         x_test: UInt[Array, 'p m'],
         error_scale: Float32[Array, ' m'] | Float32[Array, 'k m'] | None,
     ) -> tuple[UInt[Array, 'p m'], Float32[Array, ' m'] | Float32[Array, 'k m'] | None]:
-        """Place new test data on the devices of the model.
+        """Place new test data on the devices of the model, see `_device_put_test_array`."""
+        put = self._device_put_test_array
+        return put(x_test), None if error_scale is None else put(error_scale)
+
+    def _device_put_test_array(
+        self, a: Shaped[Array, '*shape m']
+    ) -> Shaped[Array, '*shape m']:
+        """Place a new test array, with the observations on the last axis, on the devices of the model.
 
         Mirror the placement of the training data done at fit time: shard over
         the mesh if there is one (the observation axis over 'data'), else move
-        to the device requested explicitly at construction, if any. The inputs
-        are donated, so they must not be used elsewhere.
+        to the device requested explicitly at construction, if any. The input
+        is donated, so it must not be used elsewhere.
         """
         mesh = self._mcmc_state.config.mesh
         if mesh is not None:
-            put = lambda a: device_put(
+            return device_put(
                 a,
                 NamedSharding(mesh, leaf_partition_spec(a.ndim, None, -1, mesh)),
                 donate=True,
             )
         elif self._device is not None:
-            put = lambda a: device_put(a, self._device, donate=True)
+            return device_put(a, self._device, donate=True)
         else:
-            return x_test, error_scale
-        if error_scale is None:
-            return put(x_test), None
-        else:
-            return put(x_test), put(error_scale)
+            return a
 
     def _check_trees(
         self, error: bool = False
@@ -2326,3 +2759,284 @@ def sample_outcome(
         outcome = jnp.where(outcome > 0, 1.0, 0.0)
 
     return outcome
+
+
+def score_basis(kind: ScoreKind, target: ScoreTarget) -> PredictKind:
+    """Return the kind of predictions a score is computed from."""
+    match target:
+        case ScoreTarget.latent:
+            out = PredictKind.latent_samples
+        case ScoreTarget.mean:
+            out = PredictKind.mean_samples
+        case ScoreTarget.outcome if kind in (
+            ScoreKind.mse,
+            ScoreKind.rmse,
+            ScoreKind.r2,
+            ScoreKind.brier,
+        ):
+            # the point prediction of the outcome is its mean
+            out = PredictKind.mean
+        case ScoreTarget.outcome:
+            out = PredictKind.outcome_samples
+    return out
+
+
+@jit(static_argnames=('has_binary', 'kind', 'target'))
+def score(
+    latent: Float32[Array, 'ndpost m'] | Float32[Array, 'ndpost k m'],
+    error_cov_inv: Float32[Array, '*chains_and_samples']
+    | Float32[Array, '*chains_and_samples k k'],
+    truth: Float32[Array, ' m'] | Float32[Array, 'k m'],
+    *,
+    error_scale: Float32[Array, ' m'] | Float32[Array, 'k m'] | None,
+    binary_indices: Int32[Array, ' kb'] | None,
+    has_binary: bool,
+    kind: ScoreKind,
+    target: ScoreTarget,
+    level: FloatLike | None,
+) -> (
+    Float32[Array, '']
+    | Float32[Array, ' k']
+    | Float32[Array, ' m']
+    | Float32[Array, 'k m']
+    | Float32[Array, 'ndpost m']
+    | Float32[Array, 'ndpost k m']
+):
+    """Implement `Bart.score` given the latent samples at the test points."""
+    # bring the univariate case to the multivariate layout with k = 1
+    univariate = truth.ndim == 1
+    if univariate:
+        latent = latent[:, None, :]
+        truth = truth[None, :]
+    ndpost, k, _ = latent.shape
+    prec = error_cov_inv.reshape(ndpost, k, k)
+    w = jnp.broadcast_to(1.0 if error_scale is None else error_scale, truth.shape)
+
+    # define a mask that indicates which outcomes are binary
+    if not has_binary:
+        binary = jnp.zeros(k, bool)
+    elif binary_indices is None:
+        binary = jnp.ones(k, bool)
+    else:
+        binary = jnp.zeros(k, bool).at[binary_indices].set(True, unique_indices=True)
+
+    # binary outcomes are booleans like `y_train`, the other truths are used as is
+    if target is ScoreTarget.outcome:
+        truth = jnp.where(binary[:, None], truth != 0, truth)
+
+    # marginal sdev of the latent error, with unit variance for binary components
+    var_unscaled = jnp.diagonal(inv_via_chol_with_gersh(prec), axis1=-2, axis2=-1)
+    sdev = jnp.sqrt(var_unscaled)[:, :, None] * w
+
+    if kind in DENSITY_KINDS:
+        out = density_score(
+            kind, latent=latent, prec=prec, y=truth, w=w, sdev=sdev, binary=binary
+        )
+    else:
+        out = component_score(
+            kind,
+            target,
+            latent=latent,
+            mean_samples=jnp.where(binary[:, None], ndtr(latent / sdev), latent),
+            sdev=sdev,
+            truth=truth,
+            binary=binary,
+            level=level,
+        )
+
+    # remove k=1 axis if the input was scalar
+    if univariate and kind not in JOINT_KINDS:
+        k_axis = 1 if kind in (ScoreKind.loglik, ScoreKind.loglik_marginal) else 0
+        out = out.squeeze(k_axis)
+
+    return out
+
+
+def density_score(
+    kind: ScoreKind,
+    *,
+    latent: Float32[Array, 'ndpost k m'],
+    prec: Float32[Array, 'ndpost k k'],
+    y: Float32[Array, 'k m'],
+    w: Float32[Array, 'k m'],
+    sdev: Float32[Array, 'ndpost k m'],
+    binary: Bool[Array, ' k'],
+) -> (
+    Float32[Array, '']
+    | Float32[Array, ' k']
+    | Float32[Array, ' m']
+    | Float32[Array, 'k m']
+    | Float32[Array, 'ndpost m']
+    | Float32[Array, 'ndpost k m']
+):
+    """Compute the scores based on the density of the outcome."""
+    # `y` must be an outcome if we arrive here, it's not a mean or a latent
+
+    # binary components: P(y = 1) = Phi(latent / sdev)
+    sign = 2 * y - 1
+    probit = jnp.where(binary[:, None], log_ndtr(sign * latent / sdev), 0.0)
+
+    if kind in JOINT_KINDS:
+        loglik = joint_normal_loglik(latent=latent, prec=prec, y=y, w=w, binary=binary)
+        loglik += probit.sum(1)
+    else:
+        normal = norm.logpdf(y, latent, sdev)
+        loglik = jnp.where(binary[:, None], probit, normal)
+
+    lpd = logmeanexp(loglik, axis=0)
+
+    match kind:
+        case ScoreKind.loglik | ScoreKind.loglik_joint | ScoreKind.loglik_marginal:
+            out = loglik
+        case ScoreKind.lpd | ScoreKind.lpd_joint | ScoreKind.lpd_marginal:
+            out = lpd
+        case ScoreKind.mlpd | ScoreKind.mlpd_joint | ScoreKind.mlpd_marginal:
+            out = lpd.mean(-1)
+        case ScoreKind.logloss:
+            out = -lpd.mean(-1)
+
+    return out
+
+
+def joint_normal_loglik(
+    *,
+    latent: Float32[Array, 'ndpost k m'],
+    prec: Float32[Array, 'ndpost k k'],
+    y: Float32[Array, 'k m'],
+    w: Float32[Array, 'k m'],
+    binary: Bool[Array, ' k'],
+) -> Float32[Array, 'ndpost m']:
+    """Compute the log density of the continuous components, joint across them."""
+    # the error is normal with covariance D Sigma D, D = diag(w). The latent
+    # errors of the binary components are independent of the others with unit
+    # variance, so their rows and columns of `prec` are those of the identity,
+    # and zeroing their residuals drops them out.
+    continuous = ~binary[:, None]
+    resid = jnp.where(continuous, (y - latent) / w, 0.0)
+    L = chol_with_gersh(prec)  # prec = L L^T
+    quad = jnp.square(jnp.einsum('sjl,sjm->slm', L, resid)).sum(1)
+    logdet = _logdet_from_chol(L)
+    log_w = jnp.where(continuous, jnp.log(w), 0.0).sum(0)
+    num_continuous = jnp.count_nonzero(continuous)
+    out = 0.5 * (logdet[:, None] - quad - num_continuous * jnp.log(2 * jnp.pi))
+    return out - log_w
+
+
+def component_score(  # noqa: C901, the match over the kinds
+    kind: ScoreKind,
+    target: ScoreTarget,
+    *,
+    latent: Float32[Array, 'ndpost k m'],
+    mean_samples: Float32[Array, 'ndpost k m'],
+    sdev: Float32[Array, 'ndpost k m'],
+    truth: Float32[Array, 'k m'],
+    binary: Bool[Array, ' k'],
+    level: FloatLike | None,
+) -> Float32[Array, ' k'] | Float32[Array, 'k m']:
+    """Compute the scores which are separate for each component."""
+    # the point prediction of the outcome is its mean
+    samples = latent if target is ScoreTarget.latent else mean_samples
+    sq_err = jnp.square(truth - samples.mean(0))
+    mse = sq_err.mean(-1)
+    outcome = target is ScoreTarget.outcome
+
+    match kind:
+        case ScoreKind.mse:
+            out = mse
+        case ScoreKind.rmse:
+            out = jnp.sqrt(mse)
+        case ScoreKind.r2:
+            out = 1 - mse / jnp.var(truth, axis=-1)
+        case ScoreKind.brier:
+            out = jnp.where(binary, mse, jnp.nan)
+        case ScoreKind.crps if outcome:
+            # the CRPS of a Bernoulli is the squared error of the probability
+            crps = crps_normal_mixture(truth, latent, sdev)
+            out = jnp.where(binary[:, None], sq_err, crps).mean(-1)
+        case ScoreKind.crps:
+            out = crps_samples(truth, samples).mean(-1)
+        case ScoreKind.pit if outcome:
+            pit = ndtr((truth - latent) / sdev).mean(0)
+            out = jnp.where(binary[:, None], jnp.nan, pit)
+        case ScoreKind.pit:
+            out = (samples <= truth).mean(0)
+        case ScoreKind.coverage if outcome:
+            # the interval is of the mixture, whose cdf is the mean of the cdfs
+            cdf = ndtr((truth - latent) / sdev).mean(0)
+            coverage = covered(cdf, 1 - cdf, level).mean(-1)
+            out = jnp.where(binary, jnp.nan, coverage)
+        case ScoreKind.coverage:
+            below = (samples < truth).mean(0)
+            above = (samples > truth).mean(0)
+            out = covered(below, above, level).mean(-1)
+
+    return out
+
+
+def covered(
+    below: Float32[Array, 'k m'], above: Float32[Array, 'k m'], level: FloatLike | None
+) -> Bool[Array, 'k m']:
+    """Check if the probabilities below and above the truth leave it in the interval."""
+    assert level is not None  # checked by `Bart.score`
+    tail = (1 - level) / 2
+    return (below >= tail) & (above >= tail)
+
+
+def crps_normal_mixture(
+    y: Float32[Array, '*shape'],
+    loc: Float32[Array, ' num_samples *shape'],
+    scale: Float32[Array, ' num_samples *shape'],
+) -> Float32[Array, '*shape']:
+    """CRPS of an equal-weight mixture of normal distributions, evaluated at `y`.
+
+    Use ``CRPS(F, y) = E|X - y| - E|X - X'| / 2``, with X, X' ~ F independent
+    (Gneiting & Raftery 2007, eq. 21), which is closed-form for normals.
+    """
+    num_samples, *_ = loc.shape
+    to_y = mean_abs_normal(y - loc, scale).mean(0)
+
+    # sum E|X_s - X_t| over the sample pairs (s, t), looping over the offset t - s
+    # mod num_samples; the offsets r and num_samples - r give the same terms
+    def add_offset(
+        r: Int32[Array, ''], acc: Float32[Array, '*shape']
+    ) -> Float32[Array, '*shape']:
+        loc_r = jnp.roll(loc, r, axis=0)
+        scale_r = jnp.roll(scale, r, axis=0)
+        pair_scale = jnp.hypot(scale, scale_r)
+        terms = mean_abs_normal(loc - loc_r, pair_scale).sum(0)
+        return acc + jnp.where(2 * r == num_samples, 1, 2) * terms
+
+    # at offset 0, E|N(0, 2 scale^2)| = 2 scale / sqrt(pi)
+    diagonal = 2 * lax.rsqrt(jnp.pi) * scale.sum(0)
+    # loop instead of vectorizing to keep the memory linear in num_samples
+    pairs = lax.fori_loop(1, num_samples // 2 + 1, add_offset, diagonal)
+    # float to avoid overflowing int32
+    return to_y - pairs / (2.0 * num_samples * num_samples)
+
+
+def mean_abs_normal(
+    loc: Float32[Array, '*shape'], scale: Float32[Array, '*shape']
+) -> Float32[Array, '*shape']:
+    """Compute ``E|X|`` with ``X ~ N(loc, scale^2)``."""
+    z = loc / scale
+    return loc * (2 * ndtr(z) - 1) + 2 * scale * norm.pdf(z)
+
+
+def crps_samples(
+    y: Float32[Array, '*shape'], samples: Float32[Array, ' num_samples *shape']
+) -> Float32[Array, '*shape']:
+    """CRPS of the empirical distribution of `samples`, evaluated at `y`.
+
+    Use ``CRPS(F, y) = E|X - y| - E|X - X'| / 2`` as `crps_normal_mixture`,
+    with the sum over the pairs of samples computed from the sorted samples.
+    """
+    num_samples, *_ = samples.shape
+    # center to reduce the rounding errors in the sum over pairs
+    center = samples.mean(0)
+    x = jnp.sort(samples - center, axis=0)
+    to_y = jnp.abs(x - (y - center)).mean(0)
+    # sum_{s,t} |x_s - x_t| = 2 sum_r (2r - S + 1) x_(r), r = 0, ..., S - 1
+    weight = 2 * jnp.arange(num_samples) - (num_samples - 1)
+    pairs = 2 * jnp.einsum('s,s...->...', weight, x)
+    # float to avoid overflowing int32
+    return to_y - pairs / (2.0 * num_samples * num_samples)

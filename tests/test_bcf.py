@@ -611,6 +611,7 @@ class TestBcf:
         """Check `standardize` sets the units of all the hyperparameters."""
         train = gen_bcf_data(keys.pop(), n=N_TRAIN)
         y = -470.3189 + 529.4714 * train.y
+        m = jnp.mean(y).item()
         s = jnp.std(y).item()
         kw: dict = dict(
             x_train=train.x,
@@ -626,6 +627,7 @@ class TestBcf:
             sample_sigma2_leaf_tau=True,
         )
         # hyperparameters in units of the standardized response
+        loc: dict = dict(offset=0.7)
         sdev: dict = dict(sigma_scale=0.3, sigma_init=0.5)
         var: dict = dict(
             tau_0_prior_var=2.0, sigma2_leaf_scale_mu=0.2, sigma2_leaf_scale_tau=0.1
@@ -633,10 +635,11 @@ class TestBcf:
         prec: dict = dict(leaf_prior_cov_inv_mu=4.0, leaf_prior_cov_inv_tau=9.0)
         key = keys.pop()
         model_std = bcf(
-            **kw, **sdev, **var, **prec, standardize=True, seed=random.clone(key)
+            **kw, **loc, **sdev, **var, **prec, standardize=True, seed=random.clone(key)
         )
         model_raw = bcf(
             **kw,
+            **{k: m + v * s for k, v in loc.items()},
             **{k: v * s for k, v in sdev.items()},
             **{k: v * s**2 for k, v in var.items()},
             **{k: v / s**2 for k, v in prec.items()},
@@ -648,6 +651,9 @@ class TestBcf:
         assert_close_matrices(preds_std['mu'], preds_raw['mu'], rtol=1e-3)
         assert_close_matrices(preds_std['tau'], preds_raw['tau'], rtol=1e-3)
         assert_close_matrices(model_std.sigma_trace, model_raw.sigma_trace, rtol=1e-3)
+        # the `offset` attribute is on the scale of `y_train` in both cases
+        assert_allclose(model_std.offset, m + loc['offset'] * s, rtol=1e-5)
+        assert_allclose(model_raw.offset, m + loc['offset'] * s, rtol=1e-5)
 
     def test_chains_convergence(self, keys: split, subtests: SubTests) -> None:
         """Two chains agree (Rhat near 1) without being identical."""

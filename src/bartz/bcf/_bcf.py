@@ -360,12 +360,19 @@ class bcf(Module):
     sigma2_leaf_scale_tau
         The shape and scale of the inverse gamma prior on the leaf variance of
         the prognostic/treatment effect forest.
+    offset
+        The prior mean of the prognostic function, on the latent probit scale
+        for binary outcomes. If not specified, for continuous outcomes it is
+        set to the mean of `y_train` if `standardize` is `False`, and to 0 if
+        `standardize` is `True`, which are equivalent, since the standardized
+        `y_train` has mean 0. For binary outcomes, it is set to
+        ``Phi^-1(mean(y_train))``.
     standardize
         Whether to standardize `y_train` internally, ignored for binary
         outcomes. If `False`, the hyperparameters with units (`sigma_scale`,
         `sigma_init`, `leaf_prior_cov_inv_*`, `tau_0_prior_var`,
-        `sigma2_leaf_scale_*`) are on the scale of `y_train` instead of the
-        standardized one.
+        `sigma2_leaf_scale_*`, `offset`) are on the scale of `y_train` instead
+        of the standardized one.
     outcome_type
         Either 'continuous' or 'binary' (probit link).
     delta_max
@@ -457,6 +464,7 @@ class bcf(Module):
         sigma2_leaf_shape_tau: FloatLike = 3.0,
         sigma2_leaf_scale_mu: FloatLike | None = None,
         sigma2_leaf_scale_tau: FloatLike | None = None,
+        offset: FloatLike | None = None,
         standardize: bool = True,
         outcome_type: Literal['continuous', 'binary'] = 'continuous',
         delta_max: FloatLike = 0.9,
@@ -521,7 +529,12 @@ class bcf(Module):
             else jnp.zeros((), dtype=bool)
         )
 
-        offset = _process_offset_settings(y_train_internal, binary_mask, None, None)
+        offset = _process_offset_settings(
+            y_train_internal,
+            binary_mask,
+            None,
+            None if offset is None else jnp.asarray(offset, jnp.float32),
+        )
 
         # the precision of a sum of trees is the one of a leaf over the trees
         if leaf_prior_cov_inv_mu is not None:
@@ -784,7 +797,8 @@ class bcf(Module):
     def offset(self) -> Float32[Array, '']:
         """The prior mean of the prognostic function.
 
-        On the latent probit scale for binary outcomes.
+        On the scale of `y_train` even if `standardize` is set, unlike the
+        `offset` argument, and on the latent probit scale for binary outcomes.
         """
         # y_mean and y_std are exactly 0 and 1 if the response is not standardized
         return self._main_trace.mu.offset * self._y_std + self._y_mean

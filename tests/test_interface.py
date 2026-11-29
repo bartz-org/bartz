@@ -87,6 +87,8 @@ from bartz._interface import (
     _guarded_response_variance,
     any_nan,
     check_augment_depth,
+    samples_cdf,
+    samples_quantile,
 )
 from bartz._jaxext import (
     get_available_cpu_count,
@@ -2211,9 +2213,10 @@ class ScoreReference:
     The arrays are in the multivariate layout, with k = 1 if univariate.
     """
 
-    # with ndpost = 50 or 100, ndpost * (1 - level) / 2 is not an integer, so
-    # the coverage of the samples does not depend on rounding at the edges
-    level = 0.75
+    # set level to such that, with ndpost = 100, ndpost * (1 - level) / 2 is an
+    # integer, where a discontinuous definition of the quantiles of the samples
+    # would be sensitive to the rounding of `level`
+    level = 0.9
 
     def __init__(self, bart: OriginalBart, bkw: BartKW) -> None:
         self.bart = bart
@@ -2397,10 +2400,18 @@ class ScoreReference:
         pairs = numpy.abs(samples[:, None] - samples[None, :]).mean((0, 1))
         crps = numpy.abs(samples - t).mean(0) - pairs / 2
 
-        # at least ``tail`` of the samples on each side of the truth
+        # the cdf interpolated between the points (x_(r), (r - 1/2) / S)
         xs = numpy.sort(samples, axis=0)
-        a = math.ceil(self.ndpost * self.tail)
-        coverage = ((t > xs[a - 1]) & (t < xs[self.ndpost - a])).mean(-1)
+        probs = (numpy.arange(self.ndpost) + 0.5) / self.ndpost
+        pit = numpy.empty((self.k, self.m))
+        for j in range(self.k):
+            for i in range(self.m):
+                pit[j, i] = numpy.interp(t[j, i], xs[:, j, i], probs, left=0, right=1)
+
+        lo, hi = numpy.quantile(
+            samples, [self.tail, 1 - self.tail], axis=0, method='hazen'
+        )
+        coverage = ((lo <= t) & (t <= hi)).mean(-1)
         assert numpy.all((coverage > 0) & (coverage < 1))
 
         scores = dict(
@@ -2408,10 +2419,42 @@ class ScoreReference:
             rmse=(numpy.sqrt(mse), 1e-5),
             r2=(1 - mse / numpy.var(t, axis=-1), 1e-5),
             crps=(crps.mean(-1), 1e-5),
-            pit=((samples <= t).mean(0), 1e-6),
+            pit=(pit, 1e-6),
             coverage=(coverage, 1e-6),
         )
         return truth, scores
+
+
+def test_samples_cdf_and_quantile(keys: split, subtests: SubTests) -> None:
+    """The interpolated distribution of samples matches numpy's 'hazen' quantiles."""
+    prob = jnp.linspace(0, 1, 201)
+    variants = dict(
+        continuous=random.normal(keys.pop(), (50, 3)),
+        # integer values to have ties
+        tied=random.randint(keys.pop(), (50, 3), 0, 10).astype(jnp.float32),
+        single=random.normal(keys.pop(), (1, 3)),
+    )
+    for name, samples in variants.items():
+        with subtests.test(name):
+            # the quantiles
+            desired = numpy.quantile(samples, prob, axis=0, method='hazen')
+            actual = samples_quantile(samples, prob)
+            assert_close_matrices(actual, desired.astype(numpy.float32), rtol=1e-6)
+
+            # the cdf, at points that are not samples, also outside their range
+            x = jnp.linspace(-12, 12, 49)[:, None] + jnp.full(3, 0.25)
+            num_samples, _ = samples.shape
+            xs = numpy.sort(samples, axis=0)
+            probs = (numpy.arange(num_samples) + 0.5) / num_samples
+            desired = numpy.stack(
+                [
+                    numpy.interp(x[:, j], xs[:, j], probs, left=0, right=1)
+                    for j in range(3)
+                ],
+                axis=1,
+            )
+            actual = vmap(samples_cdf, (None, 0))(samples, x)
+            assert_close_matrices(actual, desired.astype(numpy.float32), rtol=1e-6)
 
 
 def inapplicable_score_kinds(bkw: BartKW) -> list[tuple[str, str]]:

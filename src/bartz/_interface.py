@@ -137,14 +137,18 @@ class ScoreKind(Enum):
     ``mlpd*``, ``logloss``) and ``brier`` require ``target='outcome'``.
 
     In the formulas, :math:`s = 1, \ldots, S` indexes the posterior samples,
-    :math:`i = 1, \ldots, m` the test points, and :math:`j = 1, \ldots, k`
-    the outcome components (dropped if univariate). :math:`y_{ji}` is
-    `truth`, :math:`p_s` the density of the outcome given the parameters in
-    sample :math:`s` (the probability for binary components),
-    :math:`F_{ji}` the cumulative distribution function of the posterior of
-    the `target` (the posterior predictive for the outcome), and
-    :math:`[\cdot]` is 1 if the condition holds and 0 otherwise. The
+    :math:`i = 1, \ldots, m` the test points, and :math:`j = 1, \ldots, k` the
+    outcome components (dropped if univariate). :math:`y_{ji}` is `truth`,
+    :math:`p_s` the density of the outcome given the parameters in sample
+    :math:`s` (the probability for binary components), :math:`F_{ji}` the
+    cumulative distribution function (cdf) of the posterior of the `target`,
+    and :math:`[\cdot]` is 1 if the condition holds and 0 otherwise. The
     expectations over the posterior are exact averages over the samples.
+
+    For the outcome, :math:`F_{ji}` is the posterior predictive, the mixture of
+    the distributions of the outcome given the parameters in the samples. For
+    the mean and the latent, it's the empirical cdf interpolation defined as the
+    inverse of ``numpy.quantile(..., method='hazen')``.
     """
 
     loglik = 'loglik'
@@ -309,7 +313,9 @@ class ScoreKind(Enum):
     between the cumulative distribution function of the posterior of the
     `target` and a step at `truth`, averaged over the test points. With
     ``target='outcome'``, it equals `ScoreKind.brier` on binary components,
-    and its cost is quadratic in the number of posterior samples.
+    and its cost is quadratic in the number of posterior samples. With
+    ``target='mean'`` or ``'latent'``, :math:`F_{ji}` is the plain empirical
+    distribution of the samples, without interpolation.
 
     .. math::
         \frac1m \sum_{i=1}^m \int_{-\infty}^\infty \mathrm dt
@@ -333,13 +339,13 @@ class ScoreKind(Enum):
     components with ``target='outcome'``.
 
     Fraction of test points where `truth` lies in the equal-tailed interval
-    of the posterior of the `target` with probability `level`, i.e., where at
-    least ``(1 - level) / 2`` of the distribution is on each side of `truth`.
+    of the posterior of the `target` with probability `level`, i.e., between
+    its quantiles at ``(1 - level) / 2`` and ``(1 + level) / 2``.
 
     .. math::
         \frac1m \sum_{i=1}^m \left[
-        \min\left(F_{ji}(y_{ji}^-), 1 - F_{ji}(y_{ji})\right)
-        \ge \frac{1 - \mathtt{level}}2 \right]
+        F_{ji}^{-1}\left(\frac{1 - \mathtt{level}}2\right) \le y_{ji} \le
+        F_{ji}^{-1}\left(\frac{1 + \mathtt{level}}2\right) \right]
     """
 
 
@@ -353,12 +359,12 @@ class ScoreTarget(Enum):
 
     mean = 'mean'
     """The conditional mean of the outcome, which is the probability of 1 on
-    binary components, with the empirical distribution of
-    `PredictKind.mean_samples`."""
+    binary components, with the distribution of the samples
+    `PredictKind.mean_samples` defined in `ScoreKind`."""
 
     latent = 'latent'
-    """The latent sum of trees, with the empirical distribution of
-    `PredictKind.latent_samples`."""
+    """The latent sum of trees, with the distribution of the samples
+    `PredictKind.latent_samples` defined in `ScoreKind`."""
 
 
 # groups of score kinds
@@ -2959,27 +2965,69 @@ def component_score(  # noqa: C901, the match over the kinds
             pit = ndtr((truth - latent) / sdev).mean(0)
             out = jnp.where(binary[:, None], jnp.nan, pit)
         case ScoreKind.pit:
-            out = (samples <= truth).mean(0)
+            out = samples_cdf(samples, truth)
         case ScoreKind.coverage if outcome:
             # the interval is of the mixture, whose cdf is the mean of the cdfs
             cdf = ndtr((truth - latent) / sdev).mean(0)
-            coverage = covered(cdf, 1 - cdf, level).mean(-1)
+            tail = tail_probability(level)
+            coverage = ((cdf >= tail) & (cdf <= 1 - tail)).mean(-1)
             out = jnp.where(binary, jnp.nan, coverage)
         case ScoreKind.coverage:
-            below = (samples < truth).mean(0)
-            above = (samples > truth).mean(0)
-            out = covered(below, above, level).mean(-1)
+            tail = tail_probability(level)
+            lo, hi = samples_quantile(samples, jnp.stack([tail, 1 - tail]))
+            out = ((lo <= truth) & (truth <= hi)).mean(-1)
 
     return out
 
 
-def covered(
-    below: Float32[Array, 'k m'], above: Float32[Array, 'k m'], level: FloatLike | None
-) -> Bool[Array, 'k m']:
-    """Check if the probabilities below and above the truth leave it in the interval."""
+def tail_probability(level: FloatLike | None) -> FloatLike:
+    """Probability outside an equal-tailed interval on each side."""
     assert level is not None  # checked by `Bart.score`
-    tail = (1 - level) / 2
-    return (below >= tail) & (above >= tail)
+    return (1 - level) / 2
+
+
+def samples_cdf(
+    samples: Float32[Array, ' num_samples *shape'], x: Float32[Array, '*shape']
+) -> Float32[Array, '*shape']:
+    """Cumulative distribution function of `samples`, interpolated, evaluated at `x`.
+
+    The interpolated distribution puts mass 1 / num_samples uniformly on each
+    gap between consecutive samples, and 1 / (2 num_samples) on the smallest
+    and on the largest sample. Its quantile function is `samples_quantile`.
+    """
+    num_samples, *_ = samples.shape
+    xs = jnp.sort(samples, axis=0)
+    left = xs[:-1, ...]
+    right = xs[1:, ...]
+
+    # each gap between consecutive samples carries 1 / num_samples uniformly,
+    # or as an atom if the samples are tied
+    gap = right - left
+    positive = gap > 0
+    in_gap = jnp.clip((x - left) / jnp.where(positive, gap, 1.0), 0.0, 1.0)
+    in_gap = jnp.where(positive, in_gap, x >= left)
+
+    # plus 1 / (2 num_samples) on each of the extreme samples
+    ends = 0.5 * (x >= xs[0, ...]) + 0.5 * (x >= xs[-1, ...])
+    return (ends + in_gap.sum(0)) / num_samples
+
+
+def samples_quantile(
+    samples: Float32[Array, ' num_samples *shape'], prob: Float32[Array, ' q']
+) -> Float32[Array, ' q *shape']:
+    """Quantiles of `samples` like ``numpy.quantile(..., method='hazen')``.
+
+    The sorted samples are the quantiles at ``(r + 1/2) / num_samples``, for r
+    = 0, ..., num_samples - 1, with linear interpolation in between, and the
+    extreme samples beyond.
+    """
+    num_samples, *_ = samples.shape
+    xs = jnp.sort(samples, axis=0)
+    pos = jnp.clip(num_samples * prob - 0.5, 0, num_samples - 1)
+    below = jnp.floor(pos).astype(jnp.int32)
+    above = jnp.minimum(below + 1, num_samples - 1)
+    weight = (pos - below).reshape(pos.shape + (1,) * (xs.ndim - 1))
+    return xs[below, ...] + weight * (xs[above, ...] - xs[below, ...])
 
 
 def crps_normal_mixture(

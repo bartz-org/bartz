@@ -26,6 +26,7 @@
 
 import re
 from collections.abc import Mapping
+from importlib.metadata import version
 from itertools import permutations
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
@@ -44,6 +45,7 @@ from jax.scipy.special import ndtr
 from jaxtyping import Key, Shaped
 from numpy.testing import assert_array_less
 from numpy.typing import ArrayLike
+from packaging.version import Version
 from pytest_subtests import SubTests
 from scipy import stats
 
@@ -2849,6 +2851,18 @@ def bcf_comparison(request: pytest.FixtureRequest, keys: split) -> _BCFCompariso
     )
     st_model = stochtree.BCFModel()
     st_model.sample(**kwargs)
+
+    # WORKAROUND(stochtree<0.4.3): add the intercept to tau_hat like 0.4.3 does
+    if Version(version('stochtree')) < Version('0.4.3'):
+        coding = (
+            st_model.b1_samples - st_model.b0_samples
+            if st_model.adaptive_coding
+            else 1.0
+        )
+        tau_0 = coding * st_model.tau_0_samples.squeeze(0)
+        st_model.tau_hat_train += tau_0
+        st_model.tau_hat_test += tau_0
+
     bz_model = bst.BCFModel()
     bz_model.sample(**kwargs)
     return _BCFComparison(outcome, st_model, bz_model, data)

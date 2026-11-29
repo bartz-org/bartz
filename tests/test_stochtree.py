@@ -851,6 +851,38 @@ def test_standardization_matches(continuous_data: _Data, keys: split) -> None:
     assert_allclose(bz_model.y_std, st_model.y_std, rtol=1e-6)
 
 
+def test_no_standardize_prior_centered_at_zero(
+    continuous_data: _Data, keys: split
+) -> None:
+    """Without standardization, the forest prior is centered at 0 like in stochtree."""
+    data = continuous_data
+    num_trees = bst.MeanForestParams().num_trees
+    kwargs: dict = dict(
+        # WORKAROUND(stochtree<0.4.3): pre-0.4.3 stochtree rejects float32; cast
+        # X_train/y_train to float64. Drop dtype=np.float64 at 0.4.3.
+        X_train=np.asarray(data.X_train, dtype=np.float64),
+        y_train=np.asarray(data.y_train, dtype=np.float64) + 10.0,
+        general_params={
+            'standardize': False,
+            'sample_sigma2_global': False,
+            'sigma2_init': 1.0,
+            'random_seed': int_seed(keys.pop()),
+        },
+        # a prior variance of sigma^2 / n on the sum of trees shrinks the fit
+        # halfway to the center of the prior
+        mean_forest_params={
+            'sample_sigma2_leaf': False,
+            'sigma2_leaf_init': 1 / (N_TRAIN * num_trees),
+        },
+        **_SAMPLE_KW,
+    )
+    st_model = stochtree.BARTModel()
+    st_model.sample(**kwargs)
+    bz_model = bst.BARTModel()
+    bz_model.sample(**kwargs)
+    assert_allclose(bz_model.y_hat_train.mean(), st_model.y_hat_train.mean(), rtol=0.1)
+
+
 class _Comparison(NamedTuple):
     outcome: Literal['continuous', 'binary']
     st_model: stochtree.BARTModel
@@ -2547,6 +2579,60 @@ def test_bcf_outcome_scale_from_bcf(bcf_data: _BCFData, keys: split) -> None:
     m = _sample_bcf(bcf_data, keys.pop(), bcf_kwargs={'standardize': False})
     assert_array_equal(m.y_bar, jnp.float32(0.0))
     assert_array_equal(m.y_std, jnp.float32(1.0))
+
+
+def test_bcf_no_standardize_prior_centered_at_zero(
+    bcf_data: _BCFData, keys: split, subtests: SubTests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without standardization, the prognostic forest prior is centered at 0 like in stochtree."""
+    # Patch a stochtree bug. Without standardization, stochtree 0.4.5 starts
+    # the prognostic forest at the mean of the outcome, but then its fit misses
+    # that mean, as if the outcome were centered. We patch it to start the
+    # forest at 0 instead, which changes only the starting point of the MCMC,
+    # not the posterior.
+    prepare_for_sampler_original = stochtree.ForestSampler.prepare_for_sampler
+
+    def prepare_for_sampler_patched(*args: Any) -> None:
+        """Patch to start any forest at zero."""
+        *rest, initial_values = args
+        prepare_for_sampler_original(*rest, np.zeros_like(initial_values))
+
+    monkeypatch.setattr(
+        stochtree.ForestSampler, 'prepare_for_sampler', prepare_for_sampler_patched
+    )
+
+    data = bcf_data
+    num_trees = bst.PrognosticForestParams().num_trees
+    kwargs: dict = dict(
+        X_train=data.X_train,
+        Z_train=data.Z_train,
+        y_train=data.y_train + 10.0,
+        propensity_train=data.pihat_train,
+        general_params={
+            'standardize': False,
+            # adaptive coding makes the prognostic function mix slowly
+            'adaptive_coding': False,
+            'sample_sigma2_global': False,
+            'sigma2_global_init': 1.0,
+            'random_seed': int_seed(keys.pop()),
+        },
+        # a prior variance of sigma^2 / n on the sum of trees shrinks the fit
+        # halfway to the center of the prior
+        prognostic_forest_params={
+            'sample_sigma2_leaf': False,
+            'sigma2_leaf_init': 1 / (N_TRAIN * num_trees),
+        },
+        **_SAMPLE_KW,
+    )
+    st_model = stochtree.BCFModel()
+    st_model.sample(**kwargs)
+    bz_model = bst.BCFModel()
+    bz_model.sample(**kwargs)
+    for name in ('y_hat_train', 'mu_hat_train'):
+        with subtests.test(name):
+            assert_allclose(
+                getattr(bz_model, name).mean(), getattr(st_model, name).mean(), rtol=0.1
+            )
 
 
 def test_bcf_chains_and_thinning(bcf_data: _BCFData, keys: split) -> None:

@@ -1131,6 +1131,10 @@ def resolve_priors(
         tau_0_prior_var=var_resid
         if tfp.tau_0_prior_var is None
         else tfp.tau_0_prior_var,
+        # stochtree centers the prognostic forest at 0 on the internal scale
+        # for continuous outcomes, while `bcf` defaults to the mean of the
+        # internal response, which is 0 only if standardized
+        offset=None if is_probit else 0.0,
         init_kw=init_kw,
     )
     return kw, sigma2_init

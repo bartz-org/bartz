@@ -787,6 +787,10 @@ class BARTModel(BaseModel):
             x_train=cov.X.T,
             y_train=y_for_bartz,
             outcome_type='binary' if is_probit else 'continuous',
+            # stochtree centers the forest at `y_bar`, i.e., at 0 on the scale
+            # of `y_for_bartz` for continuous outcomes, while `Bart` defaults
+            # to the mean of `y_for_bartz`
+            offset=None if is_probit else 0.0,
             binner=partial(RangeEvenBinner, max_bins=256),
             varprob=variable_weights,
             sigma_df=sigma_df_arg,

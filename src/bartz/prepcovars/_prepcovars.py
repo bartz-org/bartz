@@ -258,14 +258,21 @@ def _uniform_splits_from_matrix(
         The excluded endpoints are the minimum and maximum value in each row of
         `X`.
     max_split : UInt[Array, ' p']
-        The number of cutpoints in each row of `splits`, i.e., ``num_bins - 1``.
+        The number of cutpoints in each row of `splits`, see `_uniform_max_split`.
     """
     low = jnp.min(X, axis=1)
     high = jnp.max(X, axis=1)
     splits = _uniform_splits_from_range(low, high, num_bins)
     assert splits.shape == (X.shape[0], num_bins - 1)
-    max_split = jnp.full(X.shape[0], num_bins - 1, minimal_unsigned_dtype(num_bins - 1))
-    return splits, max_split
+    return splits, _uniform_max_split(low, high, num_bins)
+
+
+def _uniform_max_split(
+    low: Real[Array, ' p'], high: Real[Array, ' p'], num_bins: int
+) -> UInt[Array, ' p']:
+    """Return ``num_bins - 1``, or 0 for constant predictors (``low == high``)."""
+    max_split = jnp.where(low < high, num_bins - 1, 0)
+    return max_split.astype(minimal_unsigned_dtype(num_bins - 1))
 
 
 @jit(static_argnums=(2,))
@@ -286,9 +293,10 @@ def _uniform_splits_from_range(
 
     Returns
     -------
-    A `(p, num_bins - 1)` matrix of cutpoints, with `low` and `high` excluded.
+    A `(p, num_bins - 1)` matrix of cutpoints, with `low` and `high` excluded. Rows of constant predictors are filled with the maximum value of the dtype.
     """
     splits = jnp.linspace(low, high, num_bins + 1, axis=1)[:, 1:-1]
+    splits = jnp.where((low < high)[:, None], splits, _huge_value(splits))
     (p,) = low.shape
     assert splits.shape == (p, num_bins - 1)
     return splits
@@ -330,10 +338,8 @@ def _bin_predictors_uniform(
     # away from cutpoints), matching `searchsorted(..., side='left')`
     t = (X - low[:, None]) / safe_step[:, None]
     bins = jnp.ceil(t) - 1
-    # constant predictors (step == 0) have coincident cutpoints at `low`
-    bins = jnp.where(
-        step[:, None] > 0, bins, jnp.where(low[:, None] < X, num_bins - 1, 0)
-    )
+    # constant predictors (step == 0) have no cutpoints
+    bins = jnp.where(step[:, None] > 0, bins, 0)
     bins = jnp.clip(bins, 0, num_bins - 1)
     return bins.astype(minimal_unsigned_dtype(num_bins - 1))
 
@@ -450,8 +456,8 @@ class RangeEvenBinner(Binner):
 
     For each predictor, ``max_bins - 1`` cutpoints are placed at
     equally spaced positions strictly between the minimum and the
-    maximum value observed in the training matrix. All predictors use
-    the same number of cutpoints.
+    maximum value observed in the training matrix. Constant predictors
+    get no cutpoints.
 
     Parameters
     ----------
@@ -487,9 +493,7 @@ class RangeEvenBinner(Binner):
         self._low = jnp.min(X, axis=1)
         self._high = jnp.max(X, axis=1)
         self._max_bins = max_bins
-        self.max_split = jnp.full(
-            X.shape[0], max_bins - 1, minimal_unsigned_dtype(max_bins - 1)
-        )
+        self.max_split = _uniform_max_split(self._low, self._high, max_bins)
 
     # `AbstractVar` admits a property implementation
     @property

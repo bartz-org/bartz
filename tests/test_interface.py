@@ -1514,12 +1514,9 @@ def test_constant_predictor(bkw: BartKW, subtests: SubTests) -> None:
     """
     kw = dict(bkw.kw)
 
-    # make predictor 0 constant so it has no available cutpoints; force a
-    # quantile binner because e.g. RangeEvenBinner would still place cutpoints
-    # over the degenerate range, leaving the predictor formally splittable
+    # make predictor 0 constant so it has no available cutpoints
     x = kw['x_train']
     kw['x_train'] = x.at[0, :].set(x[0, 0])
-    kw['binner'] = partial(UniqueQuantileBinner, max_subsample=None)
 
     bart = Bart(**kw)
 
@@ -1566,10 +1563,7 @@ def test_constant_predictor(bkw: BartKW, subtests: SubTests) -> None:
 def test_all_constant_predictors(bkw: BartKW) -> None:
     """With all the predictors constant, hence ignored, nothing is nan."""
     x = bkw.kw['x_train']
-    # RangeEvenBinner would place cutpoints over the degenerate range
-    kw = dict(
-        bkw.kw, x_train=jnp.broadcast_to(x[:, :1], x.shape), binner=UniqueQuantileBinner
-    )
+    kw = dict(bkw.kw, x_train=jnp.broadcast_to(x[:, :1], x.shape))
     bart = Bart(**kw)
     assert jnp.all(bart._mcmc_state.forest.max_split == 0)
     leaves = jax.tree.leaves_with_path((bart._mcmc_state, bart._main_trace))

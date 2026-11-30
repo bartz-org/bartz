@@ -22,14 +22,35 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Implement class `bcf` for Bayesian Causal Forests.
+"""Implement Bayesian Causal Forests.
 
+Main interface
+--------------
 .. autosummary::
     :toctree:
 
     bcf
     BCFPrediction
     BCFPotentialOutcomes
+
+MCMC
+----
+The low-level functions that implement the MCMC of `bcf`, analogous to
+`bartz.mcmcstep.init` and `bartz.mcmcstep.step`.
+
+.. autosummary::
+    :toctree:
+
+    init_bcf
+    step_bcf
+    BCFState
+    BCFBurninTrace
+    BCFMainTrace
 """
 
-from bartz.bcf._bcf import BCFPotentialOutcomes, BCFPrediction, bcf  # noqa: F401
+# ruff: noqa: F401
+
+from bartz.bcf._bcf import BCFPotentialOutcomes, BCFPrediction, bcf
+from bartz.bcf._state import BCFState, init_bcf
+from bartz.bcf._step import step_bcf
+from bartz.bcf._trace import BCFBurninTrace, BCFMainTrace

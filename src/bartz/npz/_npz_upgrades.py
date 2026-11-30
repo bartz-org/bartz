@@ -29,7 +29,7 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-from jaxtyping import Bool, Shaped, UInt
+from jaxtyping import Bool, Real, Shaped, UInt
 
 # the skeleton of an archive (see `bartz.npz._npz`), and the arrays it references
 Skeleton = Any
@@ -451,6 +451,74 @@ def upgrade_leaf_layout(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
     return walk(root), {**old, **new}
 
 
+def widen_constant_ranges(
+    low: Real[np.ndarray, ' p'],
+    high: Real[np.ndarray, ' p'],
+    max_split: UInt[np.ndarray, ' p'],
+    max_bins: int,
+) -> Real[np.ndarray, ' p']:
+    """Widen the range of the constant predictors with cutpoints in a `RangeEvenBinner`.
+
+    bartz 0.14 gave a constant predictor ``max_bins - 1`` cutpoints at its
+    value ``c``, putting ``x <= c`` in the first bin and ``x > c`` in the last.
+    A range from ``c`` to the next value reproduces this, but for values of
+    ``x`` within ``4 * max_bins`` times the smallest normal number above ``c``,
+    because the step of the grid must stay normal. Infinite values are left
+    alone.
+    """
+    if np.issubdtype(high.dtype, np.integer):
+        widened = high + (high < np.iinfo(high.dtype).max)
+    else:
+        gap = np.nextafter(high, np.inf) - high
+        widened = high + np.maximum(gap, 4 * max_bins * np.finfo(high.dtype).tiny)
+        widened = np.where(np.isfinite(widened), widened, high)
+    return np.where((low == high) & (max_split > 0), widened, high)
+
+
+# the fields of `RangeEvenBinner` in bartz 0.14
+RANGE_EVEN_FIELDS = frozenset({'_low', '_high', '_max_bins', 'max_split'})
+
+
+def upgrade_range_even_constant(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
+    """Keep the binning of the constant predictors in `RangeEvenBinner`.
+
+    bartz 0.14 gave them cutpoints, now they have none, see
+    `widen_constant_ranges`.
+
+    Only the classes of bartz, recognized by name, are converted. A custom
+    class with the fields of `RangeEvenBinner` and a range to widen, e.g., a
+    subclass, raises `ValueError`.
+    """
+    new: Arrays = {}
+
+    def walk(node: Skeleton) -> Skeleton:
+        if type(node) is list:
+            return [walk(v) for v in node]
+        elif type(node) is not dict or node['type'] == 'array':
+            return node
+        elif node['type'] == 'module':
+            fields = {k: walk(v) for k, v in node['fields'].items()}
+            if fields.keys() >= RANGE_EVEN_FIELDS:
+                key = fields['_high']['key']
+                high = widen_constant_ranges(
+                    old[fields['_low']['key']],
+                    old[key],
+                    old[fields['max_split']['key']],
+                    fields['_max_bins'],
+                )
+                if node['cls'] == 'RangeEvenBinner':
+                    new[key] = high
+                elif np.any(high != old[key]):
+                    raise custom_class_error(node, '_high')
+            return module(node['cls'], **fields)
+        elif type(node['items']) is dict:
+            return dict(node, items={k: walk(v) for k, v in node['items'].items()})
+        else:
+            return dict(node, items=[walk(v) for v in node['items']])
+
+    return walk(root), {**old, **new}
+
+
 def upgrade_bartz_0_14(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
     """Convert an archive written by bartz 0.14."""
     steps = (
@@ -458,6 +526,7 @@ def upgrade_bartz_0_14(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
         upgrade_sum_trees_prior,
         upgrade_peff_binary_mask,
         upgrade_leaf_layout,
+        upgrade_range_even_constant,
     )
     for step in steps:
         root, old = step(root, old)

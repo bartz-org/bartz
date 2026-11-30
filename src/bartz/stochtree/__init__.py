@@ -29,11 +29,21 @@
 
     BARTModel
     GeneralParams
-    OutcomeModel
     MeanForestParams
+    BCFModel
+    BCFGeneralParams
+    PrognosticForestParams
+    TreatmentEffectForestParams
+    OutcomeModel
     NotSampledError
 """
 
+from bartz.stochtree._bcf import (  # noqa: F401
+    BCFGeneralParams,
+    BCFModel,
+    PrognosticForestParams,
+    TreatmentEffectForestParams,
+)
 from bartz.stochtree._stochtree import (  # noqa: F401
     BARTModel,
     GeneralParams,

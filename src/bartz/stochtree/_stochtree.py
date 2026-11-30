@@ -24,21 +24,24 @@
 
 """Implement class `BARTModel` that mimics the Python package stochtree."""
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from functools import partial
 
 # WORKAROUND(python<3.15): use frozendict instead of MappingProxyType
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, overload
 
-from jax import lax
+import numpy as np
+from equinox import error_if
+from jax import lax, random
 from jax import numpy as jnp
 from jax.scipy.special import ndtr, ndtri
-from jaxtyping import Array, Float, Float32, Key, Real, Shaped
+from jaxtyping import Array, Bool, Float, Float32, Integer, Key, Real, Shaped
 
 from bartz._interface import Bart, PredictKind, Series
-from bartz._jaxext import forbid_x64, jit
+from bartz._jaxext import forbid_x64, is_key, jit, split
 from bartz.mcmcloop import MainTrace
 from bartz.mcmcstep import Wishart
 from bartz.mcmcstep._state import ArrayLike, FloatLike
@@ -88,23 +91,23 @@ class NotSampledError(ValueError, AttributeError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class GeneralParams:
-    """Mirror of stochtree's ``general_params`` dict, with the keys bartz handles."""
+class BaseGeneralParams:
+    """The keys of stochtree's ``general_params`` dict shared by `BARTModel` and `BCFModel`."""
 
     standardize: bool = True
     """Whether to standardize the outcome before fitting. Ignored for probit binary."""
 
-    sigma2_init: FloatLike | None = None
-    """Starting value of the global error variance. If `None` (default), uses ``var(resid_train)`` for continuous and ``1.0`` for probit."""
+    sample_sigma2_global: bool = True
+    """Whether to sample the global error variance, or hold it fixed at its starting value. Ignored for probit binary regression, where the variance is fixed at 1."""
 
     sigma2_global_shape: FloatLike = 0.0
-    """Shape parameter of the inverse-gamma prior on the global error variance. The default ``0`` is mapped to a near-improper prior, since bartz's scaled-inv-chi² cannot represent ``IG(0, 0)`` exactly."""
+    """Shape parameter of the inverse-gamma prior on the global error variance. bartz does not support shape ``0`` with positive scale, which yields NaN samples."""
 
     sigma2_global_scale: FloatLike = 0.0
-    """Scale parameter of the inverse-gamma prior on the global error variance. The default ``0`` is mapped to a near-improper prior, since bartz's scaled-inv-chi² cannot represent ``IG(0, 0)`` exactly."""
+    """Scale parameter of the inverse-gamma prior on the global error variance."""
 
     variable_weights: Float[ArrayLike, ' p'] | None = None
-    """Per-predictor sampling weights. Must be strictly positive; pass a small positive value to suppress a variable."""
+    """Relative probability of splitting on each covariate. The trees never split on covariates with weight 0."""
 
     random_seed: int | Key[Array, ''] | None = None
     """Seed for the random number generator. Unlike stochtree, the default
@@ -123,11 +126,19 @@ class GeneralParams:
 
 
 @dataclass(frozen=True, kw_only=True)
-class MeanForestParams:
-    """Mirror of stochtree's ``mean_forest_params`` dict, restricted to the keys bartz handles."""
+class GeneralParams(BaseGeneralParams):
+    """Mirror of stochtree's ``general_params`` dict of `BARTModel.sample`, with the keys bartz handles."""
+
+    sigma2_init: FloatLike | None = None
+    """Starting value of the global error variance. If `None` (default), uses ``var(resid_train)`` for continuous and ``1.0`` for probit."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class BaseForestParams:
+    """The keys of stochtree's forest parameter dicts shared by all forests."""
 
     num_trees: int = 200
-    """Number of trees in the conditional mean ensemble."""
+    """Number of trees in the forest."""
 
     alpha: FloatLike = 0.95
     """Tree split prior base."""
@@ -138,6 +149,26 @@ class MeanForestParams:
     min_samples_leaf: int = 5
     """Minimum number of training samples at a leaf."""
 
+    keep_vars: (
+        Sequence[str]
+        | Sequence[int]
+        | Shaped[np.ndarray, ' k_keep']
+        | Integer[Array, ' k_keep']
+        | Series
+        | None
+    ) = None
+    """Names (for dataframes) or indices of the only covariates the trees may split on."""
+
+    drop_vars: (
+        Sequence[str]
+        | Sequence[int]
+        | Shaped[np.ndarray, ' k_drop']
+        | Integer[Array, ' k_drop']
+        | Series
+        | None
+    ) = None
+    """Names (for dataframes) or indices of covariates the trees may not split on. Ignored if `keep_vars` is set."""
+
     max_depth: int = 10
     """Maximum tree depth. Must be a non-negative integer at most ``16``."""
 
@@ -145,13 +176,13 @@ class MeanForestParams:
     """Whether to sample the leaf variance with an inverse-gamma prior, or hold it fixed at `sigma2_leaf_init`."""
 
     sigma2_leaf_init: FloatLike | None = None
-    """Initial leaf variance. If `None`, matches stochtree's defaults of ``var(resid_train) / num_trees`` for continuous and ``2 / num_trees`` for probit."""
+    """Initial leaf variance. If `None`, use stochtree's default."""
 
     sigma2_leaf_shape: FloatLike = 3.0
     """Twice the shape parameter of the inverse-gamma prior on the leaf variance, i.e., the prior is ``IG(sigma2_leaf_shape / 2, sigma2_leaf_scale / 2)``."""
 
     sigma2_leaf_scale: FloatLike | None = None
-    """Twice the scale parameter of the inverse-gamma prior on the leaf variance. If `None`, defaults to ``var(resid_train) / num_trees`` for continuous and ``1 / num_trees`` for probit."""
+    """Twice the scale parameter of the inverse-gamma prior on the leaf variance. If `None`, use stochtree's default."""
 
     def __post_init__(self) -> None:
         if self.max_depth < 0:
@@ -169,6 +200,17 @@ class MeanForestParams:
                 ' grows exponentially with depth.'
             )
             raise ValueError(msg)
+
+
+@dataclass(frozen=True, kw_only=True)
+class MeanForestParams(BaseForestParams):
+    """Mirror of stochtree's ``mean_forest_params`` dict, restricted to the keys bartz handles."""
+
+    sigma2_leaf_init: FloatLike | None = None
+    """Initial leaf variance. If `None`, matches stochtree's defaults of ``var(resid_train) / num_trees`` for continuous and ``2 / num_trees`` for probit."""
+
+    sigma2_leaf_scale: FloatLike | None = None
+    """Twice the scale parameter of the inverse-gamma prior on the leaf variance. If `None`, defaults to ``var(resid_train) / num_trees`` for continuous and ``1 / num_trees`` for probit."""
 
 
 if TYPE_CHECKING:
@@ -193,51 +235,148 @@ def build_dataclass(cls: type[T], params: Mapping[str, Any] | None, name: str) -
     return cls(**params)
 
 
-class BARTModel:
-    R"""
-    BART model with a `stochtree`-compatible interface, powered by bartz.
+def unsupported_sampler_args(num_gfr: int, observation_weights: object) -> str | None:
+    """Explain why bartz does not support the stochtree sampler settings, if so."""
+    if num_gfr != 0:
+        return (
+            'num_gfr must be 0; the grow-from-root sampler is not available in bartz.'
+        )
+    elif observation_weights is not None:
+        return (
+            'observation_weights are not supported, because as of stochtree'
+            ' 0.4.5 they do not work as documented, so there is no'
+            ' stochtree behavior to mimic.'
+        )
+    else:
+        return None
 
-    This class mimics `stochtree.BARTModel` so that bartz can be used as a
-    drop-in reference implementation for testing. The intersection of features
-    is targeted: continuous regression (Gaussian outcome, identity link) and
-    binary classification (probit link) on tabular covariates.
 
-    Use the same idiomatic pattern as `stochtree.BARTModel`::
+def not_sampled_msg(model: object) -> str:
+    """Return the message of `NotSampledError`."""
+    return (
+        f'This {type(model).__name__} instance is not fitted yet. Call'
+        " 'sample' before using this model."
+    )
 
-        m = BARTModel()
-        m.sample(X_train=X, y_train=y, X_test=X_test, num_gfr=0, num_mcmc=200)
-        yhat = m.predict(X_new, terms='y_hat', type='mean')
 
-    See `GeneralParams` and `MeanForestParams` for the supported keys in the
-    ``general_params`` and ``mean_forest_params`` dicts.
+def random_keys(random_seed: int | Key[Array, ''] | None) -> split:
+    """Turn ``general_params['random_seed']`` into random keys, with seed 0 by default."""
+    seed = 0 if random_seed is None else random_seed
+    if not is_key(seed):
+        seed = random.key(seed)
+    return split(seed)
 
-    Notes
-    -----
-    Differences from `stochtree`, by design:
 
-    - ``num_gfr`` has no default and must be set explicitly to ``0``.
-    - ``mean_forest_params['max_depth']`` must be a non-negative integer at
-      most ``16``; stochtree's ``-1`` (unbounded depth) sentinel is not
-      accepted.
-    - The deprecated ``general_params['probit_outcome_model']`` flag is not
-      accepted; pass ``outcome_model=OutcomeModel('binary', 'probit')``
-      instead.
-    - ``general_params['cutpoint_grid_size']`` is not accepted; bartz uses a
-      fixed grid of 256 evenly-spaced bins per predictor. stochtree only
-      uses this parameter for the GFR sampler, which bartz does not support.
-    - Leaf-basis regression, random effects, heteroskedastic variance
-      forests, and warm-starting from a previous model are not supported.
-    - bartz uses single-precision floats, so outputs differ from stochtree
-      at the float32 precision level.
-    - ``general_params['random_seed']`` defaults to deterministic behavior
-      (seed ``0``) when unset, whereas stochtree draws a random seed. This is
-      intentional, to make repeated fits reproducible by default.
+def check_rows(
+    X: Real[Array, 'n p'], arr: Shaped[Array, ' m'], name: str, X_name: str = 'X_train'
+) -> None:
+    """Check `arr` has one entry per row of `X`."""
+    n, _ = X.shape
+    (m,) = arr.shape
+    if m != n:
+        msg = (
+            f'{X_name} and {name} length mismatch: {X_name} has {n} rows,'
+            f' {name} has {m} entries'
+        )
+        raise ValueError(msg)
 
-    References
-    ----------
-    Herren, A., Hahn, P. R., Murray, J., Carvalho, C. (2026). "StochTree:
-    BART-based modeling in R and Python". arXiv:2512.12051.
-    """
+
+def fixed_error_init_kw(sampled: bool, sigma2: FloatLike) -> dict[str, Wishart]:
+    """Return the `init` arguments that hold the error variance at `sigma2`, unless `sampled`."""
+    if sampled:
+        return {}
+    else:
+        return {
+            'error_cov_inv': Wishart(nu=None, rate=None, value=jnp.reciprocal(sigma2))
+        }
+
+
+class Covariates(NamedTuple):
+    """Training covariates, validated and converted to an array."""
+
+    X: Real[Array, 'n p']
+    """Covariates, with dataframes encoded as numerical columns."""
+
+    variable_weights: Float32[Array, ' p'] | None
+    """Splitting weights, `None` for uniform."""
+
+    columns: tuple[str, ...] | None
+    """Names of the original covariates, if they were in a dataframe."""
+
+    original_var_indices: Sequence[int]
+    """For each column of `X`, the index of the original covariate."""
+
+    num_original: int
+    """Number of original covariates."""
+
+    preprocessor: Preprocessor | None
+    """The preprocessor fitted on the dataframe, `None` for an array."""
+
+
+def fit_covariates(
+    X_train: Real[ArrayLike, 'n p'] | DataFrame,
+    variable_weights: Float[ArrayLike, ' p'] | None,
+) -> Covariates:
+    """Convert the training covariates to an array, fitting a preprocessor on dataframes."""
+    df_train = to_narwhals(X_train)
+    if df_train is None:
+        X_train_arr = check_X(X_train, name='X_train')
+        _, p = X_train_arr.shape
+        return Covariates(
+            X=X_train_arr,
+            variable_weights=check_variable_weights(variable_weights, p),
+            columns=None,
+            original_var_indices=range(p),
+            num_original=p,
+            preprocessor=None,
+        )
+    else:
+        # The preprocessor decides the default weights: uniform over the
+        # *original* columns split across each one-hot expansion (so every
+        # original variable keeps an equal splitting budget), or `None` when
+        # nothing expands (deferring to bartz's native uniform fast-path).
+        preprocessor = Preprocessor()
+        weights_np = preprocessor.fit(df_train, variable_weights=variable_weights)
+        X_train_np = preprocessor.transform(df_train)
+        if X_train_np.shape[1] == 0:
+            msg = 'X_train has no usable columns after preprocessing'
+            raise ValueError(msg)
+        columns = tuple(str(c) for c in df_train.columns)
+        return Covariates(
+            X=jnp.asarray(X_train_np),
+            variable_weights=None if weights_np is None else jnp.asarray(weights_np),
+            columns=columns,
+            original_var_indices=preprocessor.original_var_indices,
+            num_original=len(columns),
+            preprocessor=preprocessor,
+        )
+
+
+def prepare_x(
+    X: Real[ArrayLike, 'm p'] | DataFrame,
+    preprocessor: Preprocessor | None,
+    *,
+    name: str = 'X',
+) -> Real[Array, 'm p']:
+    """Convert covariates to a 2-D jax array, replaying the fitted preprocessor if any."""
+    if preprocessor is None:
+        return check_X(X, name=name)
+    else:
+        df = to_narwhals(X)
+        if df is None:
+            msg = (
+                'this model was fit on a DataFrame, so prediction covariates must'
+                ' also be a DataFrame with the same columns; got a'
+                ' non-DataFrame. Passing a raw array would bypass the fitted'
+                ' preprocessing (e.g. one-hot encoding) and silently misalign the'
+                ' features.'
+            )
+            raise TypeError(msg)
+        return jnp.asarray(preprocessor.transform(df))
+
+
+class BaseModel:
+    """Common implementation of `BARTModel` and `BCFModel`."""
 
     # public, set by sample()
     sampled: bool
@@ -247,7 +386,7 @@ class BARTModel:
     """Whether the outcome was standardized before fitting."""
 
     sample_sigma2_global: bool
-    """Whether the global error variance is sampled (always ``True``)."""
+    """Whether the global error variance is sampled (always ``False`` for probit binary regression)."""
 
     probit_outcome_model: bool
     """Whether the model uses a binary outcome with probit link."""
@@ -267,8 +406,20 @@ class BARTModel:
     num_chains: int
     """Number of independent MCMC chains."""
 
+    keep_every: int
+    """Thinning factor of the retained MCMC samples."""
+
     num_samples: int
     """Total number of retained posterior samples (``num_mcmc * num_chains``)."""
+
+    n_train: int
+    """Number of training observations."""
+
+    n_test: int
+    """Number of test observations (``0`` if `X_test` was not supplied)."""
+
+    has_test: bool
+    """Whether `X_test` was supplied to `sample`."""
 
     sigma2_init: FloatLike
     """Starting value of the global error variance actually used to seed the chain."""
@@ -282,29 +433,24 @@ class BARTModel:
     has_rfx: bool
     """Whether the model includes random effects (always ``False``)."""
 
-    include_mean_forest: bool
-    """Whether the model includes a conditional mean forest (always ``True``)."""
-
     include_variance_forest: bool
     """Whether the model includes a variance forest (always ``False``)."""
 
     y_hat_train: Float32[Array, 'n num_samples']
-    """Posterior predictions at the training covariates, in the original outcome scale."""
+    """Posterior predictions at the training points, in the original outcome scale."""
 
-    global_var_samples: Float32[Array, ' num_samples']
-    """Posterior samples of the global error variance. For probit binary regression, an array of ones."""
-
-    sample_sigma2_leaf: bool
-    """Whether the leaf variance is sampled."""
-
-    leaf_scale_samples: Float32[Array, ' num_samples'] | None
-    """Posterior samples of the leaf variance, in the standardized outcome scale, or `None` if not sampled."""
+    global_var_samples: Float32[Array, ' num_samples'] | None
+    """Posterior samples of the global error variance, or `None` if not sampled."""
 
     y_hat_test: Float32[Array, 'm num_samples'] | None
-    """Posterior predictions at `X_test` if it was supplied to `sample`, else `None`."""
+    """Posterior predictions at the test points if `X_test` was supplied to `sample`, else `None`."""
 
-    _bart: Bart
     _preprocessor: Preprocessor | None
+    _ppd_key: Key[Array, '']
+    """Base key of `sample_posterior_predictive`."""
+
+    _ppd_count: int
+    """Number of calls to `sample_posterior_predictive`, folded into `_ppd_key`."""
 
     def __init__(self) -> None:
         self.sampled = False
@@ -314,54 +460,197 @@ class BARTModel:
         """Return whether `sample` has been called."""
         return self.sampled
 
-    def _prepare_training_inputs(
+    def _store_settings(
         self,
-        X_train: Real[ArrayLike, 'n p'] | DataFrame,
-        y_train: Real[ArrayLike, ' n'] | Series,
-        gp: GeneralParams,
-    ) -> tuple[Real[Array, 'n p'], Real[Array, ' n'], Float32[Array, ' p'] | None]:
-        """Coerce inputs and build variable weights, fitting the DataFrame preprocessor if any."""
-        y_train_arr = _coerce_response(y_train, name='y_train')
+        *,
+        preprocessor: Preprocessor | None,
+        ppd_key: Key[Array, ''],
+        outcome_model: OutcomeModel,
+        num_burnin: int,
+        num_mcmc: int,
+        num_chains: int,
+        keep_every: int,
+        n_train: int,
+        sample_sigma2_global: bool,
+        sigma2_init: FloatLike,
+        y_bar: Float32[Array, ''],
+        y_std: Float32[Array, ''],
+        standardize: bool,
+    ) -> None:
+        """Populate the public attributes common to all models, but the predictions."""
+        self._preprocessor = preprocessor
+        self._ppd_key = ppd_key
+        self._ppd_count = 0
+        self.sampled = True
+        self.standardize = standardize
+        self.sample_sigma2_global = sample_sigma2_global
+        self.probit_outcome_model = outcome_model.outcome == 'binary'
+        self.outcome_model = outcome_model
+        self.num_gfr = 0
+        self.num_burnin = num_burnin
+        self.num_mcmc = num_mcmc
+        self.num_chains = num_chains
+        self.keep_every = keep_every
+        self.num_samples = num_mcmc * num_chains
+        self.n_train = n_train
+        self.sigma2_init = sigma2_init
+        self.y_bar = y_bar
+        self.y_std = y_std
+        self.has_rfx = False
+        self.include_variance_forest = False
 
-        df_train = to_narwhals(X_train)
-        if df_train is None:
-            self._preprocessor = None
-            X_train_arr = check_X(X_train, name='X_train')
-            _, p = X_train_arr.shape
-            varprob = check_variable_weights(gp.variable_weights, p)
+    def _draw_outcomes(
+        self, eta: Float32[Array, 'm num_samples'], num_draws_per_sample: int | None
+    ) -> (
+        Real[Array, 'm num_samples'] | Real[Array, 'm num_samples num_draws_per_sample']
+    ):
+        """Implement `sample_posterior_predictive` given the predictions."""
+        if num_draws_per_sample is None:
+            num_draws_per_sample = (
+                1 if self.num_samples >= 1000 else math.ceil(1000 / self.num_samples)
+            )
+
+        if self.probit_outcome_model:
+            sigma2 = None
+        elif self.global_var_samples is None:
+            sigma2_fixed = self.sigma2_init * jnp.square(self.y_std)
+            sigma2 = jnp.broadcast_to(sigma2_fixed, (self.num_samples,))
         else:
-            # The preprocessor decides the default weights: uniform over the
-            # *original* columns split across each one-hot expansion (so every
-            # original variable keeps an equal splitting budget), or `None` when
-            # nothing expands (deferring to bartz's native uniform fast-path).
-            self._preprocessor = Preprocessor()
-            weights_np = self._preprocessor.fit(
-                df_train, variable_weights=gp.variable_weights
-            )
-            X_train_np = self._preprocessor.transform(df_train)
-            if X_train_np.shape[1] == 0:
-                msg = 'X_train has no usable columns after preprocessing'
-                raise ValueError(msg)
-            X_train_arr = jnp.asarray(X_train_np)
-            varprob = None if weights_np is None else jnp.asarray(weights_np)
+            sigma2 = self.global_var_samples
 
-        n, _ = X_train_arr.shape
-        if y_train_arr.shape[0] != n:
-            msg = (
-                f'X_train and y_train length mismatch: X_train has {n} rows,'
-                f' y_train has {y_train_arr.shape[0]} entries'
-            )
-            raise ValueError(msg)
-        return X_train_arr, y_train_arr, varprob
+        key = random.fold_in(self._ppd_key, self._ppd_count)
+        self._ppd_count += 1
+        return sample_outcome(key, eta, sigma2, num_draws_per_sample)
+
+    def _extract(
+        self, term: str, parameters: Mapping[str, tuple[str, str]], kind: str
+    ) -> tuple[Shaped[Array, '*shape'] | None, str]:
+        """Get a parameter by name, given a map of names to attributes and descriptions, returning also why it may be `None`."""
+        if term in parameters:
+            attr, what = parameters[term]
+            return getattr(self, attr), f'This model does not have {what}'
+        else:
+            return None, f'term {term} is not a valid {kind} model term'
+
+    def __str__(self) -> str:
+        if self.sampled:
+            return self._describe()
+        else:
+            return f'Empty {type(self).__name__}() object: not yet sampled'
+
+    __repr__ = __str__
+
+    def _describe(self) -> str:
+        """Describe the fitted model with the same text as stochtree."""
+        raise NotImplementedError
+
+    def _describe_sampler(self) -> str:
+        """Describe the MCMC settings with the same text as stochtree."""
+        chains = 'chain' if self.num_chains == 1 else 'chains'
+        if self.keep_every == 1:
+            thinning = 'retaining every iteration (i.e. no thinning)'
+        else:
+            thinning = f'retaining every {self.keep_every}th iteration (i.e. thinning)'
+        return (
+            f'The sampler was run for {self.num_gfr} GFR iterations, with'
+            f' {self.num_chains} {chains} of {self.num_burnin} burn-in iterations'
+            f' and {self.num_mcmc} MCMC iterations, {thinning}\n'
+        )
+
+
+# the terms of `BARTModel.predict` and their keys in its output
+BART_TERMS: Mapping[str, str] = MappingProxyType(
+    {'y_hat': 'y_hat', 'mean_forest': 'mean_forest_predictions'}
+)
+
+# the terms of `BARTModel.extract_parameter`, their attributes and descriptions
+BART_PARAMETERS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        **dict.fromkeys(
+            ('sigma2', 'global_error_scale', 'sigma2_global'),
+            ('global_var_samples', 'global variance parameter samples'),
+        ),
+        **dict.fromkeys(
+            ('sigma2_leaf', 'leaf_scale'),
+            ('leaf_scale_samples', 'leaf variance parameter samples'),
+        ),
+        'y_hat_train': ('y_hat_train', 'in-sample mean function prediction samples'),
+        'y_hat_test': ('y_hat_test', 'test set mean function prediction samples'),
+    }
+)
+
+
+class BARTModel(BaseModel):
+    R"""
+    BART model with a `stochtree`-compatible interface, powered by bartz.
+
+    This class mimics `stochtree.BARTModel`. The main difference is that
+    `bartz` does not implement "grow-from-root" (XBART), so the `stochtree`
+    defaults of 0 burnin and 100 saved MCMC iterations are best changed::
+
+        m = BARTModel()
+        m.sample(X_train=X, y_train=y, X_test=X_test, num_gfr=0, num_burnin=1000, num_mcmc=1000)
+        yhat = m.predict(X_new, terms='y_hat', type='mean')
+
+    See `GeneralParams` and `MeanForestParams` for the supported keys in the
+    ``general_params`` and ``mean_forest_params`` dicts.
+
+    Notes
+    -----
+    Differences from `stochtree`:
+
+    - ``num_gfr`` has no default and must be set explicitly to ``0``.
+    - The arguments of `sample` after ``y_train``, and of the other methods
+      after the covariates, are keyword-only, because some of stochtree's
+      positional arguments are not supported.
+    - ``mean_forest_params['max_depth']`` must be a non-negative integer at
+      most ``16``; stochtree's ``-1`` (unbounded depth) sentinel is not
+      accepted.
+    - The deprecated ``general_params['probit_outcome_model']`` flag is not
+      accepted; pass ``outcome_model=OutcomeModel('binary', 'probit')``
+      instead.
+    - ``general_params['cutpoint_grid_size']`` is not accepted; bartz uses a
+      fixed grid of 256 evenly-spaced bins per predictor. stochtree only
+      uses this parameter for the GFR sampler, which bartz does not support.
+    - Leaf-basis regression, random effects, heteroskedastic variance
+      forests, and warm-starting from a previous model are not supported.
+    - ``observation_weights`` are not supported, because as of stochtree
+      0.4.5 they do not work as documented, so there is no stochtree behavior
+      to mimic.
+    - bartz uses single-precision floats, so outputs differ from stochtree
+      at the float32 precision level.
+    - ``general_params['random_seed']`` defaults to deterministic behavior
+      (seed ``0``) when unset, whereas stochtree draws a random seed. This is
+      intentional, to make repeated fits reproducible by default.
+
+    References
+    ----------
+    Herren, A., Hahn, P. R., Murray, J., Carvalho, C. (2026). "StochTree:
+    BART-based modeling in R and Python". arXiv:2512.12051.
+    """
+
+    num_covariates: int
+    """Number of covariates after preprocessing, e.g., after one-hot encoding."""
+
+    include_mean_forest: bool
+    """Whether the model includes a conditional mean forest (always ``True``)."""
+
+    sample_sigma2_leaf: bool
+    """Whether the leaf variance is sampled."""
+
+    leaf_scale_samples: Float32[Array, ' num_samples'] | None
+    """Posterior samples of the leaf variance, in the standardized outcome scale, or `None` if not sampled."""
+
+    _bart: Bart
 
     @forbid_x64
     def sample(
         self,
         X_train: Real[ArrayLike, 'n p'] | DataFrame,
         y_train: Real[ArrayLike, ' n'] | Series,
+        *,
         X_test: Real[ArrayLike, 'm p'] | DataFrame | None = None,
         observation_weights: Float[ArrayLike, ' n'] | Series | None = None,
-        *,
         num_gfr: int,
         num_burnin: int = 0,
         num_mcmc: int = 100,
@@ -370,9 +659,6 @@ class BARTModel:
         bart_kwargs: Mapping[str, Any] = MappingProxyType({}),
     ) -> None:
         """Fit the model.
-
-        The signature mirrors `stochtree.BARTModel.sample`, restricted to the
-        keyword arguments bartz supports.
 
         Parameters
         ----------
@@ -386,15 +672,14 @@ class BARTModel:
             Optional test covariates; if given, predictions are cached on
             them in `y_hat_test`.
         observation_weights
-            Optional positive per-observation weights scaling the residual
-            variance (``y_i | - ~ N(mu(X_i), sigma^2 / w_i)``). Not supported
-            with a probit outcome model.
+            Not supported, must be `None`.
         num_gfr
-            Number of grow-from-root iterations. Must be ``0``.
+            Number of grow-from-root iterations. Must be set explicitly to ``0``.
         num_burnin
-            Number of MCMC burn-in iterations.
+            Number of MCMC burn-in iterations. Recommended to set it to 1000.
         num_mcmc
-            Number of retained MCMC iterations per chain.
+            Number of retained MCMC iterations per chain. Recommended to set it
+            to 1000.
         general_params
             Optional override for the keys of `GeneralParams`.
         mean_forest_params
@@ -407,15 +692,16 @@ class BARTModel:
         Raises
         ------
         NotImplementedError
-            If ``num_gfr`` is non-zero.
-        ValueError
-            If `observation_weights` are set with a probit outcome model.
+            If ``num_gfr`` is non-zero or `observation_weights` is set.
+
+        Notes
+        -----
+        The signature mirrors `stochtree.BARTModel.sample`, restricted to the
+        arguments bartz supports. This method invokes `bartz.Bart` under the
+        hood.
         """
-        if num_gfr != 0:
-            msg = (
-                'num_gfr must be 0; the grow-from-root sampler is not available'
-                ' in bartz.'
-            )
+        msg = unsupported_sampler_args(num_gfr, observation_weights)
+        if msg is not None:
             raise NotImplementedError(msg)
 
         gp = build_dataclass(GeneralParams, general_params, 'general_params')
@@ -425,21 +711,18 @@ class BARTModel:
 
         is_probit = gp.outcome_model.outcome == 'binary'
 
-        # stochtree does not support heteroskedastic probit
-        if is_probit and observation_weights is not None:
-            msg = (
-                'observation_weights are not supported with a probit outcome'
-                ' model; stochtree does not support heteroskedastic probit.'
-            )
-            raise ValueError(msg)
-
-        X_train_arr, y_train_arr, variable_weights = self._prepare_training_inputs(
-            X_train, y_train, gp
+        cov = fit_covariates(X_train, gp.variable_weights)
+        variable_weights = select_covariates(cov, mfp.keep_vars, mfp.drop_vars)
+        y = _coerce_response(y_train, name='y_train')
+        check_rows(cov.X, y, 'y_train')
+        x_test = (
+            None
+            if X_test is None
+            else prepare_x(X_test, cov.preprocessor, name='X_test')
         )
+        sample_sigma2_global = gp.sample_sigma2_global and not is_probit
 
-        y_bar, y_std, y_for_bartz = standardize_y(
-            y_train_arr, is_probit, gp.standardize
-        )
+        y_bar, y_std, y_for_bartz = standardize_y(y, is_probit, gp.standardize)
 
         bart_num_chains = None if gp.num_chains == 1 else gp.num_chains
 
@@ -494,15 +777,21 @@ class BARTModel:
                 )
             )
 
-        binner = partial(RangeEvenBinner, max_bins=256)
+        error_init_kw = fixed_error_init_kw(
+            sample_sigma2_global or is_probit, sigma2_init_stored
+        )
 
-        seed = 0 if gp.random_seed is None else gp.random_seed
+        keys = random_keys(gp.random_seed)
 
         kwargs: dict = dict(
-            x_train=X_train_arr.T,
+            x_train=cov.X.T,
             y_train=y_for_bartz,
             outcome_type='binary' if is_probit else 'continuous',
-            binner=binner,
+            # stochtree centers the forest at `y_bar`, i.e., at 0 on the scale
+            # of `y_for_bartz` for continuous outcomes, while `Bart` defaults
+            # to the mean of `y_for_bartz`
+            offset=None if is_probit else 0.0,
+            binner=partial(RangeEvenBinner, max_bins=256),
             varprob=variable_weights,
             sigma_df=sigma_df_arg,
             sigma_scale=sigma_scale_arg,
@@ -511,14 +800,13 @@ class BARTModel:
             power=mfp.beta,
             base=mfp.alpha,
             tau_num=tau_num_arg,
-            error_scale=observation_weights,
             num_trees=mfp.num_trees,
             n_save=num_mcmc,
             n_burn=num_burnin,
             n_skip=gp.keep_every,
             printevery=None,
             num_chains=bart_num_chains,
-            seed=seed,
+            seed=keys.pop(),
             maxdepth=mfp.max_depth,
             precompute_predict_train=True,
         )
@@ -537,70 +825,68 @@ class BARTModel:
                     'min_points_per_leaf': mfp.min_samples_leaf,
                     'min_points_per_decision_node': 2 * mfp.min_samples_leaf,
                     **leaf_init_kw,
+                    **error_init_kw,
                 },
                 **kwargs.get('init_kw', {}),
             ),
         )
-        self._bart = Bart(**kwargs)
-        self._finalize_sample(
+        bart = Bart(**kwargs)
+        # predicting may raise, so do it before modifying the model
+        if x_test is None:
+            latent_test = None
+        else:
+            latent_test = bart.predict(x_test.T, kind=PredictKind.latent_samples)
+
+        self._bart = bart
+        n_train, num_covariates = cov.X.shape
+        self._store_settings(
+            preprocessor=cov.preprocessor,
+            ppd_key=keys.pop(),
             outcome_model=gp.outcome_model,
             num_burnin=num_burnin,
             num_mcmc=num_mcmc,
             num_chains=gp.num_chains,
-            sample_sigma2_leaf=mfp.sample_sigma2_leaf,
+            keep_every=gp.keep_every,
+            n_train=n_train,
+            sample_sigma2_global=sample_sigma2_global,
             sigma2_init=sigma2_init_stored,
             y_bar=y_bar,
             y_std=y_std,
             standardize=gp.standardize,
-            X_test=X_test,
+        )
+        self._store_outputs(
+            num_covariates=num_covariates,
+            sample_sigma2_leaf=mfp.sample_sigma2_leaf,
+            latent_test=latent_test,
         )
 
-    def _finalize_sample(
+    def _store_outputs(
         self,
         *,
-        outcome_model: OutcomeModel,
-        num_burnin: int,
-        num_mcmc: int,
-        num_chains: int,
+        num_covariates: int,
         sample_sigma2_leaf: bool,
-        sigma2_init: FloatLike,
-        y_bar: Float32[Array, ''],
-        y_std: Float32[Array, ''],
-        standardize: bool,
-        X_test: Real[ArrayLike, 'm p'] | DataFrame | None,
+        latent_test: Float32[Array, 'num_samples m'] | None,
     ) -> None:
-        """Populate the public attributes after `_bart` has been constructed."""
-        is_probit = outcome_model.outcome == 'binary'
-        self.sampled = True
-        self.standardize = standardize
-        self.sample_sigma2_global = True
-        self.sample_sigma2_leaf = sample_sigma2_leaf
-        self.probit_outcome_model = is_probit
-        self.outcome_model = outcome_model
-        self.num_gfr = 0
-        self.num_burnin = num_burnin
-        self.num_mcmc = num_mcmc
-        self.num_chains = num_chains
-        self.num_samples = num_mcmc * num_chains
-        self.sigma2_init = sigma2_init
-        self.y_bar = y_bar
-        self.y_std = y_std
-        self.has_rfx = False
+        """Populate the public attributes specific to `BARTModel`."""
+        self.num_covariates = num_covariates
         self.include_mean_forest = True
-        self.include_variance_forest = False
+        self.sample_sigma2_leaf = sample_sigma2_leaf
 
         # cached outputs in stochtree's (n, num_samples) layout, original scale
         self.y_hat_train = self._predict_y_hat_internal('train')
-        if X_test is not None:
-            self.y_hat_test = self._predict_y_hat_internal(self._prepare_x(X_test).T)
+        if latent_test is not None:
+            self.y_hat_test = self._latent_to_y_hat(latent_test)
+            self.n_test, _ = self.y_hat_test.shape
         else:
             self.y_hat_test = None
+            self.n_test = 0
+        self.has_test = latent_test is not None
 
-        if is_probit:
-            self.global_var_samples = jnp.ones((self.num_samples,))
-        else:
+        if self.sample_sigma2_global:
             sigma = self._bart.get_error_sdev()
-            self.global_var_samples = (sigma * y_std) ** 2
+            self.global_var_samples = jnp.square(sigma * self.y_std)
+        else:
+            self.global_var_samples = None
 
         if sample_sigma2_leaf:
             self.leaf_scale_samples = get_leaf_scale_samples(
@@ -688,57 +974,269 @@ class BARTModel:
             If `sample` has not been called yet.
         """
         if not self.sampled:
-            msg = (
-                "This BARTModel instance is not fitted yet. Call 'sample' before"
-                ' using this model.'
+            raise NotSampledError(not_sampled_msg(self))
+        terms_tuple = check_predict_args(
+            type, scale, terms, self.probit_outcome_model, (*BART_TERMS, 'all')
+        )
+        pred = self._predict_y_hat_internal(prepare_x(X, self._preprocessor).T)
+        pred = transform_prediction(pred, scale, type)
+        keys = requested_terms(terms_tuple, BART_TERMS)
+        return pack_terms(dict.fromkeys(keys, pred))
+
+    def compute_contrast(
+        self,
+        X_0: Real[ArrayLike, 'm p'] | DataFrame,
+        X_1: Real[ArrayLike, 'm p'] | DataFrame,
+        *,
+        type: Literal['posterior', 'mean'] = 'posterior',  # noqa: A002
+        scale: Literal['linear', 'probability'] = 'linear',
+    ) -> Float32[Array, 'm num_samples'] | Float32[Array, ' m']:
+        """Compute the difference between the predictions at `X_1` and at `X_0`.
+
+        Parameters
+        ----------
+        X_0
+            Covariates of the subtracted predictions, with shape ``(m, p)``.
+        X_1
+            Covariates of the other predictions, with shape ``(m, p)``.
+        type
+            ``'posterior'`` returns one contrast per posterior sample, with
+            shape ``(m, num_samples)``. ``'mean'`` averages them, returning a
+            vector of shape ``(m,)``.
+        scale
+            ``'linear'``, or, for probit binary regression, ``'probability'``
+            to contrast ``Phi(eta)``.
+
+        Returns
+        -------
+        The contrast ``predict(X_1) - predict(X_0)``.
+
+        Raises
+        ------
+        NotSampledError
+            If `sample` has not been called yet.
+        """
+        if not self.sampled:
+            raise NotSampledError(not_sampled_msg(self))
+        check_interval_scale(scale)
+        check_predict_args(
+            type, scale, 'y_hat', self.probit_outcome_model, (*BART_TERMS, 'all')
+        )
+        pred_1 = self.predict(X_1, terms='y_hat', scale=scale)
+        pred_0 = self.predict(X_0, terms='y_hat', scale=scale)
+        return transform_prediction(pred_1 - pred_0, 'linear', type)
+
+    @overload
+    def compute_posterior_interval(
+        self,
+        X: Real[ArrayLike, 'm p'] | DataFrame,
+        *,
+        terms: Literal['y_hat', 'mean_forest'],
+        level: FloatLike = 0.95,
+        scale: Literal['linear', 'probability'] = 'linear',
+    ) -> dict[str, Float32[Array, ' m']]: ...
+
+    @overload
+    def compute_posterior_interval(
+        self,
+        X: Real[ArrayLike, 'm p'] | DataFrame,
+        *,
+        terms: Literal['all'] = 'all',
+        level: FloatLike = 0.95,
+        scale: Literal['linear', 'probability'] = 'linear',
+    ) -> dict[str, dict[str, Float32[Array, ' m']]]: ...
+
+    @overload
+    def compute_posterior_interval(
+        self,
+        X: Real[ArrayLike, 'm p'] | DataFrame,
+        *,
+        terms: Sequence[Literal['y_hat', 'mean_forest', 'all']],
+        level: FloatLike = 0.95,
+        scale: Literal['linear', 'probability'] = 'linear',
+    ) -> (
+        dict[str, Float32[Array, ' m']] | dict[str, dict[str, Float32[Array, ' m']]]
+    ): ...
+
+    def compute_posterior_interval(
+        self,
+        X: Real[ArrayLike, 'm p'] | DataFrame,
+        *,
+        terms: Literal['y_hat', 'mean_forest', 'all']
+        | Sequence[Literal['y_hat', 'mean_forest', 'all']] = 'all',
+        level: FloatLike = 0.95,
+        scale: Literal['linear', 'probability'] = 'linear',
+    ) -> dict[str, Float32[Array, ' m']] | dict[str, dict[str, Float32[Array, ' m']]]:
+        """Compute equal-tailed posterior credible intervals of the predictions.
+
+        Parameters
+        ----------
+        X
+            Covariates with shape ``(m, p)``.
+        terms
+            Like in `predict`.
+        level
+            Posterior probability of the interval, between 0 and 1.
+        scale
+            ``'linear'``, or, for probit binary regression, ``'probability'``
+            for intervals on ``Phi(eta)``.
+
+        Returns
+        -------
+        A dict with keys ``'lower'`` and ``'upper'``, or, for multiple terms, a dict of such dicts keyed like the output of `predict`.
+
+        Raises
+        ------
+        NotSampledError
+            If `sample` has not been called yet.
+        """
+        if not self.sampled:
+            raise NotSampledError(not_sampled_msg(self))
+        check_interval_scale(scale)
+        level = check_level(level)
+        return prediction_interval(self.predict(X, terms=terms, scale=scale), level)
+
+    @forbid_x64
+    def sample_posterior_predictive(
+        self,
+        X: Real[ArrayLike, 'm p'] | DataFrame,
+        *,
+        num_draws_per_sample: int | None = None,
+    ) -> (
+        Real[Array, 'm num_samples'] | Real[Array, 'm num_samples num_draws_per_sample']
+    ):
+        """Sample outcomes from the posterior predictive distribution.
+
+        Parameters
+        ----------
+        X
+            Covariates with shape ``(m, p)``.
+        num_draws_per_sample
+            Number of draws per posterior sample. If `None`, it is 1 if
+            there are at least 1000 posterior samples, else enough to get at
+            least 1000 draws per observation.
+
+        Returns
+        -------
+        The draws, with shape ``(m, num_samples)`` if there is one draw per sample, else ``(m, num_samples, num_draws_per_sample)``.
+
+        Raises
+        ------
+        NotSampledError
+            If `sample` has not been called yet.
+
+        Notes
+        -----
+        The draws are random, and change at each call. Their sequence is
+        determined by ``general_params['random_seed']``.
+        """
+        if not self.sampled:
+            raise NotSampledError(not_sampled_msg(self))
+        eta = self._predict_y_hat_internal(prepare_x(X, self._preprocessor).T)
+        return self._draw_outcomes(eta, num_draws_per_sample)
+
+    def has_term(self, term: Literal['mean_forest', 'y_hat', 'all']) -> bool:
+        """Return whether the model includes a term.
+
+        Parameters
+        ----------
+        term
+            The term to check.
+
+        Returns
+        -------
+        `True` for the terms in the signature, else `False`.
+        """
+        return term in ('mean_forest', 'y_hat', 'all')
+
+    def extract_parameter(
+        self,
+        term: Literal[
+            'sigma2',
+            'global_error_scale',
+            'sigma2_global',
+            'sigma2_leaf',
+            'leaf_scale',
+            'y_hat_train',
+            'y_hat_test',
+        ],
+    ) -> Float32[Array, ' num_samples'] | Float32[Array, 'n num_samples']:
+        """Return the posterior samples of a parameter by name.
+
+        Parameters
+        ----------
+        term
+            ``'sigma2'`` (alias ``'global_error_scale'`` or
+            ``'sigma2_global'``) for `global_var_samples`, ``'sigma2_leaf'``
+            (alias ``'leaf_scale'``) for `leaf_scale_samples`,
+            ``'y_hat_train'``, or ``'y_hat_test'``.
+
+        Returns
+        -------
+        The samples, indexed by the last axis.
+
+        Raises
+        ------
+        NotSampledError
+            If `sample` has not been called yet.
+        ValueError
+            If `term` is not valid or the model does not have it.
+        """
+        if not self.sampled:
+            raise NotSampledError(not_sampled_msg(self))
+        value, msg = self._extract(term, BART_PARAMETERS, 'BART')
+        if value is None:
+            raise ValueError(msg)
+        return value
+
+    def summary(self) -> None:
+        """Print a description of the model and summaries of its posterior samples.
+
+        Raises
+        ------
+        NotSampledError
+            If `sample` has not been called yet.
+        """
+        if not self.sampled:
+            raise NotSampledError(not_sampled_msg(self))
+        out = f'BART Model Summary:\n-------------------\n{self}\n'
+        if self.global_var_samples is not None:
+            out += summarize_samples(
+                'Summary of sigma^2 posterior: ', 'samples', self.global_var_samples
             )
-            raise NotSampledError(msg)
-        terms_tuple = check_predict_args(type, scale, terms, self.probit_outcome_model)
-
-        pred = self._predict_y_hat_internal(self._prepare_x(X).T)
-
-        if self.probit_outcome_model and scale in ('probability', 'class'):
-            prob = ndtr(pred)
-            pred_out = jnp.where(prob < 0.5, 0, 1) if scale == 'class' else prob
-        else:
-            pred_out = pred
-
-        if type == 'mean':
-            pred_out = jnp.mean(pred_out, axis=1)
-
-        wants_y_hat = ('y_hat' in terms_tuple) or ('all' in terms_tuple)
-        wants_mean_forest = ('mean_forest' in terms_tuple) or ('all' in terms_tuple)
-        single = sum([wants_y_hat, wants_mean_forest]) == 1
-        if single:
-            return pred_out
-        result: dict[str, Shaped[Array, '...']] = {}
-        if wants_y_hat:
-            result['y_hat'] = pred_out
-        if wants_mean_forest:
-            result['mean_forest_predictions'] = pred_out
-        return result
-
-    def _prepare_x(self, X: Real[ArrayLike, 'm p'] | DataFrame) -> Real[Array, 'm p']:
-        """Convert covariates to a 2-D jax array, replaying the fitted preprocessor if any."""
-        if self._preprocessor is None:
-            return check_X(X)
-        df = to_narwhals(X)
-        if df is None:
-            msg = (
-                'this model was fit on a DataFrame, so prediction covariates must'
-                ' also be a DataFrame with the same columns; got a'
-                ' non-DataFrame. Passing a raw array would bypass the fitted'
-                ' preprocessing (e.g. one-hot encoding) and silently misalign the'
-                ' features.'
+        if self.leaf_scale_samples is not None:
+            out += summarize_samples(
+                'Summary of leaf scale posterior: ', 'samples', self.leaf_scale_samples
             )
-            raise TypeError(msg)
-        return jnp.asarray(self._preprocessor.transform(df))
+        out += summarize_predictions(self.y_hat_train, self.y_hat_test, 'predictions')
+        print(out)  # noqa: T201
+
+    def _describe(self) -> str:
+        terms = ['mean forest']
+        if self.sample_sigma2_global:
+            terms.append('global error variance model')
+        if self.sample_sigma2_leaf:
+            terms.append('mean forest leaf scale model')
+        link = 'with a probit link' if self.probit_outcome_model else 'as gaussian'
+        out = (
+            f'BARTModel run with {join_terms(terms)}\nOutcome was modeled {link}'
+            ' with a constant leaf prior for the mean forest'
+        )
+        if self.standardize:
+            out += '\nOutcome was standardized'
+        return f'{out}\n{self._describe_sampler()}'
 
     def _predict_y_hat_internal(
         self, x: Real[ArrayLike, 'p m'] | Literal['train']
     ) -> Float32[Array, 'm num_samples']:
         """Return predictions on the original outcome scale, layout ``(m, num_samples)``."""
         latent = self._bart.predict(x, kind=PredictKind.latent_samples)
+        return self._latent_to_y_hat(latent)
+
+    def _latent_to_y_hat(
+        self, latent: Float32[Array, 'num_samples m']
+    ) -> Float32[Array, 'm num_samples']:
+        """Convert the predictions of `Bart` to the original outcome scale."""
         if self.probit_outcome_model:
             # bartz integrates the binary offset into latent; result already on probit scale.
             return latent.T
@@ -874,14 +1372,111 @@ def check_variable_weights(
     return arr
 
 
+def select_covariates(
+    cov: Covariates,
+    keep_vars: Sequence[str]
+    | Sequence[int]
+    | Shaped[np.ndarray, ' k_keep']
+    | Integer[Array, ' k_keep']
+    | Series
+    | None,
+    drop_vars: Sequence[str]
+    | Sequence[int]
+    | Shaped[np.ndarray, ' k_drop']
+    | Integer[Array, ' k_drop']
+    | Series
+    | None,
+) -> Float32[Array, ' p'] | None:
+    """Return the splitting weights, zeroed for the covariates excluded by `keep_vars` or `drop_vars`."""
+    mask = covariate_mask(keep_vars, drop_vars, cov.columns, cov.num_original)
+    if mask is None:
+        return cov.variable_weights
+    else:
+        mask = mask[np.asarray(cov.original_var_indices)]
+        # like stochtree, exclude covariates by zeroing their weights, which
+        # are uniform over the original covariates by default
+        weights = (
+            1.0 / cov.num_original
+            if cov.variable_weights is None
+            else cov.variable_weights
+        )
+        return jnp.where(mask, weights, 0.0)
+
+
+def covariate_mask(
+    keep_vars: Sequence[str]
+    | Sequence[int]
+    | Shaped[np.ndarray, ' k_keep']
+    | Integer[Array, ' k_keep']
+    | Series
+    | None,
+    drop_vars: Sequence[str]
+    | Sequence[int]
+    | Shaped[np.ndarray, ' k_drop']
+    | Integer[Array, ' k_drop']
+    | Series
+    | None,
+    columns: Sequence[str] | None,
+    p: int,
+) -> Bool[Array, ' p'] | None:
+    """Mark the covariates the trees may split on, or return `None` if all."""
+    if keep_vars is not None:
+        keep = covariate_indices(keep_vars, columns, p, 'keep_vars')
+        return jnp.zeros(p, bool).at[keep].set(True)
+    elif drop_vars is not None:
+        drop = covariate_indices(drop_vars, columns, p, 'drop_vars')
+        return jnp.ones(p, bool).at[drop].set(False)
+    else:
+        return None
+
+
+def covariate_indices(
+    covariates: Sequence[str]
+    | Sequence[int]
+    | Shaped[np.ndarray, ' k']
+    | Integer[Array, ' k']
+    | Series,
+    columns: Sequence[str] | None,
+    p: int,
+    name: str,
+) -> Integer[Array, ' k']:
+    """Convert covariate names or indices to indices, with friendly errors."""
+    arr = covariates if isinstance(covariates, Array) else np.asarray(covariates)
+    if arr.ndim != 1:
+        msg = f'{name} must be a list or 1d array of covariate names or indices'
+        raise ValueError(msg)
+
+    if arr.size == 0:
+        indices = jnp.zeros(0, int)
+    elif arr.dtype.kind == 'U' or (
+        arr.dtype.kind == 'O' and all(isinstance(c, str) for c in arr.tolist())
+    ):
+        if columns is None:
+            msg = f'{name} may contain covariate names only if X_train is a dataframe'
+            raise ValueError(msg)
+        unknown = sorted(set(arr.tolist()) - set(columns))
+        if unknown:
+            msg = f'{name} contains names not in X_train: {unknown}'
+            raise ValueError(msg)
+        indices = jnp.array([columns.index(c) for c in arr.tolist()])
+    elif arr.dtype.kind in 'iu':
+        indices = jnp.asarray(arr)
+    else:
+        msg = f'{name} must contain covariate names or indices, got {arr.dtype}'
+        raise ValueError(msg)
+
+    out_of_range = jnp.any((indices < 0) | (indices >= p))
+    return error_if(indices, out_of_range, f'{name} contains indices outside [0, {p})')
+
+
 def check_predict_args(
     type_: Literal['posterior', 'mean'],
     scale: Literal['linear', 'probability', 'class'],
-    terms: Literal['y_hat', 'mean_forest', 'all']
-    | Sequence[Literal['y_hat', 'mean_forest', 'all']],
+    terms: str | Sequence[str],
     probit_outcome_model: bool,
+    valid_terms: Sequence[str],
 ) -> tuple[str, ...]:
-    """Validate `BARTModel.predict` arguments, returning the normalized terms tuple."""
+    """Validate the arguments of `predict`, returning the normalized terms tuple."""
     if scale not in ('linear', 'probability', 'class'):
         msg = f"scale must be 'linear', 'probability', or 'class'; got {scale!r}"
         raise ValueError(msg)
@@ -899,8 +1494,8 @@ def check_predict_args(
         raise ValueError(msg)
     terms_tuple = (terms,) if isinstance(terms, str) else tuple(terms)
     for t in terms_tuple:
-        if t not in ('y_hat', 'mean_forest', 'all'):
-            msg = f'unknown term {t!r}; valid terms are y_hat, mean_forest, all'
+        if t not in valid_terms:
+            msg = f'unknown term {t!r}; valid terms are {", ".join(valid_terms)}'
             raise ValueError(msg)
     if scale == 'class' and set(terms_tuple) != {'y_hat'}:
         # match stochtree: 'class' converts only the single 'y_hat' term, so it
@@ -908,6 +1503,141 @@ def check_predict_args(
         msg = "scale='class' is only supported when requesting a single 'y_hat' term"
         raise ValueError(msg)
     return terms_tuple
+
+
+def check_interval_scale(scale: str) -> None:
+    """Validate `scale` for the methods that do not support ``'class'``."""
+    if scale not in ('linear', 'probability'):
+        msg = f"scale must be 'linear' or 'probability'; got {scale!r}"
+        raise ValueError(msg)
+
+
+@jit(static_argnames=('scale', 'type_'))
+def transform_prediction(
+    pred: Float32[Array, 'm num_samples'],
+    scale: Literal['linear', 'probability', 'class'],
+    type_: Literal['posterior', 'mean'],
+) -> Shaped[Array, 'm num_samples'] | Shaped[Array, ' m']:
+    """Convert the latent predictions to `scale` and average them if ``type_='mean'``."""
+    if scale == 'probability':
+        pred = ndtr(pred)
+    elif scale == 'class':
+        pred = jnp.where(ndtr(pred) < 0.5, 0, 1)
+    if type_ == 'mean':
+        pred = jnp.mean(pred, axis=1)
+    return pred
+
+
+def requested_terms(terms: tuple[str, ...], keys: Mapping[str, str]) -> tuple[str, ...]:
+    """Map the requested terms to their output keys, in the order of `keys`."""
+    return tuple(key for term, key in keys.items() if term in terms or 'all' in terms)
+
+
+def pack_terms(
+    values: Mapping[str, Shaped[Array, '*shape']],
+) -> Shaped[Array, '*shape'] | dict[str, Shaped[Array, '*shape']]:
+    """Return the only requested term as is, else a dict of all of them."""
+    if len(values) == 1:
+        (value,) = values.values()
+        return value
+    else:
+        return dict(values)
+
+
+def check_level(level: FloatLike) -> Float32[Array, '']:
+    """Check the level of a posterior interval is in (0, 1)."""
+    level = jnp.asarray(level)
+    return error_if(level, ~((level > 0) & (level < 1)), 'level must be in (0, 1)')
+
+
+def prediction_interval(
+    pred: Float32[Array, 'm num_samples']
+    | Mapping[str, Float32[Array, 'm num_samples']],
+    level: Float32[Array, ''],
+) -> dict[str, Float32[Array, ' m']] | dict[str, dict[str, Float32[Array, ' m']]]:
+    """Compute the posterior intervals of one or more predicted terms."""
+    if isinstance(pred, Mapping):
+        # some terms are the same array under two names
+        distinct = {id(v): v for v in pred.values()}
+        intervals = {i: posterior_interval(v, level) for i, v in distinct.items()}
+        return {k: dict(intervals[id(v)]) for k, v in pred.items()}
+    else:
+        return posterior_interval(pred, level)
+
+
+@jit
+def posterior_interval(
+    samples: Float32[Array, 'm num_samples'], level: FloatLike
+) -> dict[str, Float32[Array, ' m']]:
+    """Compute the equal-tailed interval along the samples axis."""
+    tail = (1 - level) / 2
+    lower, upper = jnp.quantile(samples, jnp.array([tail, 1 - tail]), axis=1)
+    return {'lower': lower, 'upper': upper}
+
+
+@jit(static_argnames='num_draws')
+def sample_outcome(
+    key: Key[Array, ''],
+    eta: Float32[Array, 'm num_samples'],
+    sigma2: Float32[Array, ' num_samples'] | None,
+    num_draws: int,
+) -> Real[Array, 'm num_samples'] | Real[Array, 'm num_samples num_draws']:
+    """Sample outcomes with mean `eta` and variance `sigma2`, or probit if `sigma2` is `None`."""
+    noise = random.normal(key, (*eta.shape, num_draws))
+    if sigma2 is None:
+        draws = jnp.where(eta[..., None] + noise > 0, 1, 0)
+    else:
+        draws = eta[..., None] + jnp.sqrt(sigma2)[:, None] * noise
+    if num_draws == 1:
+        return draws.squeeze(-1)
+    else:
+        return draws
+
+
+def summarize_samples(header: str, unit: str, x: Float32[Array, ' n']) -> str:
+    """Format the mean, standard deviation and quantiles of `x` like stochtree."""
+    (n,) = x.shape
+    return (
+        f'{header}{n} {unit}, mean = {x.mean().item():.3f}, standard deviation'
+        f' = {x.std().item():.3f}, quantiles:\n{quantile_lines(x)}'
+    )
+
+
+def quantile_lines(x: Float32[Array, ' n']) -> str:
+    """Format the quantiles of `x` like stochtree, one per line."""
+    probs = (0.025, 0.1, 0.25, 0.5, 0.75, 0.9, 0.975)
+    quantiles = jnp.quantile(x, jnp.array(probs)).tolist()
+    return ''.join(
+        f'  {p * 100:5.1f}%: {q:.3f}\n' for p, q in zip(probs, quantiles, strict=True)
+    )
+
+
+def summarize_predictions(
+    train: Float32[Array, 'n num_samples'],
+    test: Float32[Array, 'm num_samples'] | None,
+    what: str,
+) -> str:
+    """Summarize the posterior means at the training and test points like stochtree."""
+    out = summarize_samples(
+        f'Summary of in-sample posterior mean {what}: \n',
+        'observations',
+        train.mean(axis=1),
+    )
+    if test is not None:
+        out += summarize_samples(
+            f'Summary of test-set posterior mean {what}: \n',
+            'observations',
+            test.mean(axis=1),
+        )
+    return out
+
+
+def join_terms(terms: Sequence[str]) -> str:
+    """Join the descriptions of the terms of a model like stochtree."""
+    if len(terms) > 2:
+        return f'{", ".join(terms[:-1])}, and {terms[-1]}'
+    else:
+        return ' and '.join(terms)
 
 
 def check_X(

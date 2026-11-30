@@ -46,10 +46,17 @@ from scipy import special, stats
 from scipy.stats import ks_1samp
 
 from bartz._jaxext import split
-from bartz.bcf import BCFPrediction, bcf
-from bartz.bcf._state import BCFState, init_bcf, swap_mu_tau_forests
-from bartz.bcf._step import B_GAP, bcf_step, sample_gapped_normal
-from bartz.bcf._trace import BCFBurninTrace, BCFMainTrace
+from bartz.bcf import (
+    BCFBurninTrace,
+    BCFMainTrace,
+    BCFPrediction,
+    BCFState,
+    bcf,
+    init_bcf,
+    step_bcf,
+)
+from bartz.bcf._state import swap_mu_tau_forests
+from bartz.bcf._step import B_GAP, sample_gapped_normal
 from bartz.grove import evaluate_forest, is_leaf_used
 from bartz.mcmcloop import run_mcmc
 from bartz.mcmcstep import Forest, Wishart
@@ -242,13 +249,9 @@ def init_bcf_state(key: Key[Array, ''], data: BCFData, **kwargs: Any) -> BCFStat
         num_trees_tau=NUM_TREES_TAU,
         p_nonterminal_mu=jnp.full(MAX_DEPTH, 0.95),
         p_nonterminal_tau=jnp.full(MAX_DEPTH, 0.95),
-        # unit leaf precisions, with a prior on the first
-        sum_trees_prior_cov_inv_mu=Wishart(
-            nu=6.0, rate=2.0 * NUM_TREES_MU, value=1.0 / NUM_TREES_MU
-        ),
-        sum_trees_prior_cov_inv_tau=Wishart(
-            nu=None, rate=None, value=1.0 / NUM_TREES_TAU
-        ),
+        # unit precisions of the sums of trees, with a prior on the first
+        sum_trees_prior_cov_inv_mu=Wishart(nu=6.0, rate=2.0, value=1.0),
+        sum_trees_prior_cov_inv_tau=Wishart(nu=None, rate=None, value=1.0),
         min_points_per_leaf_mu=10,
         min_points_per_leaf_tau=10,
         error_cov_inv=Wishart(nu=1.0, rate=1.0, value=1.0),
@@ -275,7 +278,7 @@ def resample_data(key: Key[Array, ''], state: BCFState) -> BCFState:
     """Draw new data from the model given the parameters in `state`.
 
     `resid` is updated incrementally rather than recomputed, such that errors
-    in its bookkeeping by `bcf_step` persist.
+    in its bookkeeping by `step_bcf` persist.
     """
     eta = linear_predictor(state)
     eps = random.normal(key, eta.shape)
@@ -322,7 +325,7 @@ def run_geweke(
     outcome_type: Literal['continuous', 'binary'],
     adaptive_coding: bool,
 ) -> BCFState:
-    """Alternate `bcf_step` and `resample_data` in many independent chains.
+    """Alternate `step_bcf` and `resample_data` in many independent chains.
 
     The model has one predictor with two cutpoints, trees of depth 2, and 4
     datapoints per predictor value, half of them treated.
@@ -362,7 +365,7 @@ def run_geweke(
 
     def geweke_step(key: Key[Array, ''], state: BCFState) -> BCFState:
         keys = split(key)
-        return bcf_step(keys.pop(), resample_data(keys.pop(), state))
+        return step_bcf(keys.pop(), resample_data(keys.pop(), state))
 
     @jit
     def run(key: Key[Array, ''], states: BCFState) -> BCFState:
@@ -411,6 +414,48 @@ class TestBcf:
         assert loaded_model.mu_test is None
         assert loaded_model.tau_test is None
         assert loaded_model.yhat_test is None
+
+    def test_varprob(self, keys: split) -> None:
+        """`varprob_*` weigh the predictors of each forest, zero excluding them."""
+        train = gen_bcf_data(keys.pop(), n=N_TRAIN)
+        _, p = train.x.shape
+        # the propensity score is the last predictor
+        varprob_mu = jnp.arange(p + 1.0)
+        varprob_tau = jnp.ones(p + 1).at[1].set(0.0)
+        model = bcf(
+            x_train=train.x,
+            y_train=train.y,
+            z_train=train.z,
+            pihat_train=train.pihat,
+            include_pihat_in_tau=True,
+            num_trees_mu=NUM_TREES_MU,
+            num_trees_tau=NUM_TREES_TAU,
+            ndpost=NDPOST,
+            nskip=NSKIP,
+            varprob_mu=varprob_mu,
+            varprob_tau=varprob_tau,
+            seed=keys.pop(),
+        )
+        state = nnone(model._mcmc_state)
+        for forest, varprob in (
+            (state.forest, varprob_mu),
+            (state.forest_tau, varprob_tau),
+        ):
+            blocked = varprob == 0
+            assert_array_equal(forest.max_split == 0, blocked)
+            log_s = nnone(forest.sparsity.log_s)
+            assert_close_matrices(
+                log_s[~blocked], jnp.log(varprob[~blocked]), rtol=1e-6
+            )
+
+        kw: dict = dict(x_train=train.x, y_train=train.y, z_train=train.z, nskip=NSKIP)
+        with (
+            jaxtyping_disabled(),
+            pytest.raises(ValueError, match=r'`varprob_tau` must have shape \(5,\)'),
+        ):
+            bcf(**kw, varprob_tau=jnp.ones(p + 1))
+        with pytest.raises(EQX_RUNTIME_ERRORS, match='with at least one > 0'):
+            bcf(**kw, varprob_mu=jnp.zeros(p))
 
     def test_save_load_npz_standardized(self, keys: split, tmp_path: Path) -> None:
         """Tests that saving and loading an auto-standardized model preserves scale metadata and unscaling."""
@@ -566,6 +611,7 @@ class TestBcf:
         """Check `standardize` sets the units of all the hyperparameters."""
         train = gen_bcf_data(keys.pop(), n=N_TRAIN)
         y = -470.3189 + 529.4714 * train.y
+        m = jnp.mean(y).item()
         s = jnp.std(y).item()
         kw: dict = dict(
             x_train=train.x,
@@ -581,6 +627,7 @@ class TestBcf:
             sample_sigma2_leaf_tau=True,
         )
         # hyperparameters in units of the standardized response
+        loc: dict = dict(offset=0.7)
         sdev: dict = dict(sigma_scale=0.3, sigma_init=0.5)
         var: dict = dict(
             tau_0_prior_var=2.0, sigma2_leaf_scale_mu=0.2, sigma2_leaf_scale_tau=0.1
@@ -588,10 +635,11 @@ class TestBcf:
         prec: dict = dict(leaf_prior_cov_inv_mu=4.0, leaf_prior_cov_inv_tau=9.0)
         key = keys.pop()
         model_std = bcf(
-            **kw, **sdev, **var, **prec, standardize=True, seed=random.clone(key)
+            **kw, **loc, **sdev, **var, **prec, standardize=True, seed=random.clone(key)
         )
         model_raw = bcf(
             **kw,
+            **{k: m + v * s for k, v in loc.items()},
             **{k: v * s for k, v in sdev.items()},
             **{k: v * s**2 for k, v in var.items()},
             **{k: v / s**2 for k, v in prec.items()},
@@ -603,6 +651,9 @@ class TestBcf:
         assert_close_matrices(preds_std['mu'], preds_raw['mu'], rtol=1e-3)
         assert_close_matrices(preds_std['tau'], preds_raw['tau'], rtol=1e-3)
         assert_close_matrices(model_std.sigma_trace, model_raw.sigma_trace, rtol=1e-3)
+        # the `offset` attribute is on the scale of `y_train` in both cases
+        assert_allclose(model_std.offset, m + loc['offset'] * s, rtol=1e-5)
+        assert_allclose(model_raw.offset, m + loc['offset'] * s, rtol=1e-5)
 
     def test_chains_convergence(self, keys: split, subtests: SubTests) -> None:
         """Two chains agree (Rhat near 1) without being identical."""
@@ -711,7 +762,7 @@ class TestBcf:
         train = gen_bcf_data(keys.pop(), n=N_TRAIN)
         init_state = init_bcf_state(keys.pop(), train)
 
-        new_state = bcf_step(keys.pop(), init_state)
+        new_state = step_bcf(keys.pop(), init_state)
 
         # `resid` is stored scaled (``resid_unit * resid = data residual``)
         assert_close_matrices(
@@ -733,10 +784,10 @@ class TestBcf:
 
         state = replace(state, b_prior_cov_inv=jnp.float32(1e12))
         for _ in range(3):
-            state = bcf_step(keys.pop(), state)
+            state = step_bcf(keys.pop(), state)
         state = replace(state, b_prior_cov_inv=jnp.float32(2.0))
         for _ in range(2):
-            state = bcf_step(keys.pop(), state)
+            state = step_bcf(keys.pop(), state)
 
         # the error of `tau_X` scales with the residuals, while the tau forest
         # may happen to be close to 0, so compare it to the data scale
@@ -805,10 +856,10 @@ class TestBcf:
         outcome_type: Literal['continuous', 'binary'],
         adaptive_coding: bool,
     ) -> None:
-        """Check `bcf_step` keeps parameters and data jointly distributed as the model.
+        """Check `step_bcf` keeps parameters and data jointly distributed as the model.
 
-        Alternate `bcf_step` with drawing new data given the parameters, in many
-        independent chains (Geweke 2004). If `bcf_step` leaves the posterior
+        Alternate `step_bcf` with drawing new data given the parameters, in many
+        independent chains (Geweke 2004). If `step_bcf` leaves the posterior
         invariant, the parameters stay distributed as their prior, which is
         easy to write down with one predictor with two cutpoints and trees of
         depth 2. The chains start from fixed values, and need some steps to
@@ -874,11 +925,11 @@ class TestBcf:
         ('adaptive_coding', 'prec_count_num_trees'),
         [(False, None), (True, None), (True, 1)],
     )
-    def test_bcf_step_tau_prec_tree_cache(
+    def test_step_bcf_tau_prec_tree_cache(
         self, keys: split, adaptive_coding: bool, prec_count_num_trees: int | None
     ) -> None:
         """
-        Check `bcf_step` keeps the tau forest's `prec_tree` cache consistent.
+        Check `step_bcf` keeps the tau forest's `prec_tree` cache consistent.
 
         The tau likelihood precision of each datapoint is ``b_z**2``, so after a
         step that resamples the coding weights, the cached per-leaf sums must
@@ -910,7 +961,7 @@ class TestBcf:
         check_tau_prec_tree(state, 'at init: ')
 
         for i in range(4):
-            state = bcf_step(keys.pop(), state)
+            state = step_bcf(keys.pop(), state)
             check_tau_prec_tree(state, f'after step {i + 1}: ')
 
     def test_swap_mu_tau_forests(self, keys: split) -> None:
@@ -942,9 +993,7 @@ class TestBcf:
             return init_bcf_state(
                 random.clone(binner_key),
                 train,
-                sum_trees_prior_cov_inv_tau=Wishart(
-                    nu=6.0, rate=2.0 * NUM_TREES_TAU, value=1.0 / NUM_TREES_TAU
-                ),
+                sum_trees_prior_cov_inv_tau=Wishart(nu=6.0, rate=2.0, value=1.0),
                 adaptive_coding=True,
                 num_chains=num_chains,
             )
@@ -970,10 +1019,10 @@ class TestBcf:
         # per-chain keys
         for i in range(3):
             key = keys.pop()
-            multi = bcf_step(key, multi)
+            multi = step_bcf(key, multi)
             single_keys = random.split(random.clone(key), num_chains)
             singles = [
-                bcf_step(k, s) for k, s in zip(single_keys, singles, strict=True)
+                step_bcf(k, s) for k, s in zip(single_keys, singles, strict=True)
             ]
             check_chains_match(multi, singles, f'step {i + 1}: ')
 
@@ -989,7 +1038,7 @@ class TestBcf:
 
         key = keys.pop()
         kw: dict = dict(
-            step=bcf_step,
+            step=step_bcf,
             burnin_trace_type=BCFBurninTrace,
             main_trace_type=BCFMainTrace,
         )
@@ -1730,6 +1779,20 @@ class TestBcf:
             model.predict_potential_outcomes(
                 test.x, key=keys.pop(), pihat_test=test.pihat
             )
+
+    def test_x64_low_level(self, keys: split) -> None:
+        """`init_bcf` and `step_bcf` raise under `jax_enable_x64` or with 64-bit inputs."""
+        train = gen_bcf_data(keys.pop(), n=N_TRAIN)
+        with raises_x64_enabled():
+            init_bcf_state(keys.pop(), train)
+        with pytest.raises(TypeError, match='`y` has dtype float64'):
+            init_bcf_state(keys.pop(), train, y=to_64_bit(train.y))
+
+        state = init_bcf_state(keys.pop(), train)
+        with raises_x64_enabled():
+            step_bcf(keys.pop(), state)
+        with pytest.raises(TypeError, match=r'`state\..+` has dtype float64'):
+            step_bcf(keys.pop(), to_64_bit(state))
 
     @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
     # on gpu the mcmc is not deterministic at fixed seed

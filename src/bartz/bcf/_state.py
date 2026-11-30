@@ -28,9 +28,9 @@ from dataclasses import replace
 from typing import Literal
 
 import jax.numpy as jnp
-from jaxtyping import Array, Bool, Float32, UInt
+from jaxtyping import Array, Bool, Float, Float32, UInt
 
-from bartz._jaxext import field
+from bartz._jaxext import field, forbid_x64
 from bartz.mcmcstep import Forest, State, Wishart, init
 from bartz.mcmcstep._axes import CHAIN_AXIS
 from bartz.mcmcstep._state import ArrayLike, FloatLike, initial_prec_tree
@@ -72,6 +72,7 @@ class BCFState(State):
     into `State.config` with the forests by `swap_mu_tau_forests`."""
 
 
+@forbid_x64
 def init_bcf(
     *,
     X_unified: UInt[ArrayLike, 'p n'],
@@ -91,14 +92,17 @@ def init_bcf(
     min_points_per_leaf_tau: int,
     filter_splitless_vars_mu: int = 0,
     filter_splitless_vars_tau: int = 0,
+    log_s_mu: Float32[ArrayLike, ' p'] | None = None,
+    log_s_tau: Float32[ArrayLike, ' p'] | None = None,
     tau_0_prior_var: FloatLike | None = None,
     sample_intercept: bool = True,
     adaptive_coding: bool = False,
+    b_init: tuple[FloatLike, FloatLike] | Float[ArrayLike, ' 2'] | None = None,
     error_cov_inv: Wishart | None = None,
     num_chains: int | None = None,
 ) -> BCFState:
     """
-    Initialize a BCFState as a subclass of State.
+    Initialize the MCMC state of a Bayesian Causal Forest.
 
     Parameters
     ----------
@@ -135,6 +139,11 @@ def init_bcf(
     filter_splitless_vars_tau
         The maximum number of predictors without splits that each forest can
         ignore, see `bartz.mcmcstep.init`. Must be known at trace time.
+    log_s_mu
+    log_s_tau
+        The logarithms of the prior probabilities of splitting on each
+        predictor in the prognostic and treatment forests, see
+        `bartz.mcmcstep.init`. `None` for uniform.
     tau_0_prior_var
         Prior variance for the global treatment intercept `tau_0`.
     sample_intercept
@@ -142,6 +151,10 @@ def init_bcf(
     adaptive_coding
         Whether to use adaptive coding for the treatment effect, see
         `bartz.bcf.bcf`.
+    b_init
+        The initial coding weights of untreated and treated units with
+        adaptive coding, default ``(-0.5, 0.5)``. Ignored without adaptive
+        coding.
     error_cov_inv
         The Wishart prior on the error precision and its initial value, `None`
         for binary outcomes. See `bartz.mcmcstep.init`.
@@ -180,6 +193,7 @@ def init_bcf(
         p_nonterminal=p_nonterminal_mu,
         sum_trees_prior_cov_inv=sum_trees_prior_cov_inv_mu,
         filter_splitless_vars=filter_splitless_vars_mu,
+        log_s=log_s_mu,
         min_points_per_leaf=min_points_per_leaf_mu,
         min_points_per_decision_node=2 * min_points_per_leaf_mu,
         error_cov_inv=error_cov_inv,
@@ -201,6 +215,7 @@ def init_bcf(
         p_nonterminal=p_nonterminal_tau,
         sum_trees_prior_cov_inv=sum_trees_prior_cov_inv_tau,
         filter_splitless_vars=filter_splitless_vars_tau,
+        log_s=log_s_tau,
         min_points_per_leaf=min_points_per_leaf_tau,
         min_points_per_decision_node=2 * min_points_per_leaf_tau,
         # tau is pretend-initialized as continuous outcome, so pass a dummy error_cov_inv
@@ -212,7 +227,7 @@ def init_bcf(
     state_mu = replace(state_mu, X=state_tau.X)
 
     if adaptive_coding:
-        b_init = jnp.array([-0.5, 0.5])
+        b_init = jnp.array([-0.5, 0.5] if b_init is None else b_init, jnp.float32)
         b_prior_cov_inv = jnp.array(2.0, jnp.float32)
     else:
         b_init = jnp.array([0.0, 1.0])
@@ -222,7 +237,7 @@ def init_bcf(
     chain_shape = () if num_chains is None else (num_chains,)
     (n,) = trt_array.shape
 
-    # the tau likelihood precision of each datapoint is b_z^2 (see `bcf_step`),
+    # the tau likelihood precision of each datapoint is b_z^2 (see `step_bcf`),
     # so seed the tau forest's per-leaf precision cache from the coding weights
     # rather than from the missingness mask used by the tau init
     forest_tau = state_tau.forest

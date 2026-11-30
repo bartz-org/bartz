@@ -108,10 +108,10 @@ class mc_gbart(Module):
         conditional rather than substituting expected counts.
     varprob
         The probability distribution over the `p` predictors for choosing a
-        predictor to split on in a decision node a priori. Must be > 0. It does
-        not need to be normalized to sum to 1. If not specified, use a uniform
-        distribution. If ``sparse=True``, this is used as initial value for the
-        MCMC.
+        predictor to split on in a decision node a priori. It does not need to
+        be normalized to sum to 1. A zero excludes a predictor. If not
+        specified, use a uniform distribution. If ``sparse=True``, this is only
+        the initial value for the MCMC, and must be > 0.
     xinfo
         A matrix with the cutpoins to use to bin each predictor. If not
         specified, it is generated automatically according to `usequants` and
@@ -128,7 +128,8 @@ class mc_gbart(Module):
     rm_const
         How to treat predictors with no associated decision rules (i.e., there
         are no available cutpoints for that predictor). If `True` (default),
-        they are ignored. If `False`, an error is raised if there are any.
+        they are ignored. If `False`, an error is raised if there are any,
+        apart from those excluded by `varprob`.
     sigest
         An estimate of the residual standard deviation on `y_train`, used to set
         `lambda_`. If not specified, it is estimated by linear regression (with

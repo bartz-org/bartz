@@ -22,7 +22,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Implement `bcf_step`."""
+"""Implement `step_bcf`."""
 
 from dataclasses import replace
 from typing import cast
@@ -36,6 +36,7 @@ from jaxtyping import Array, Float, Float32, Key, UInt
 
 from bartz._jaxext import (
     float32_matmuls,
+    forbid_x64,
     jit,
     sliced_map,
     split,
@@ -103,7 +104,7 @@ def recompute_prec_trees(
 
 
 @named_call
-def bcf_step_mu(key: Key[Array, ''], state: BCFState) -> BCFState:
+def step_mu(key: Key[Array, ''], state: BCFState) -> BCFState:
     """Update the prognostic forest and the prior precision of its sum of trees."""
     # `step` rebuilds the state with `replace`, so it preserves the subclass.
     # WORKAROUND(python<3.12): type `step` as generic over the state subclass
@@ -113,12 +114,12 @@ def bcf_step_mu(key: Key[Array, ''], state: BCFState) -> BCFState:
 
 
 @named_call
-def bcf_step_tau_0(key: Key[Array, ''], state: BCFState) -> BCFState:
+def step_tau_0(key: Key[Array, ''], state: BCFState) -> BCFState:
     """Update the treatment effect intercept."""
     # `resid` is stored scaled: ``resid_unit * resid = data residual``, whereas
     # `tau_0`, `tau_X`, `b`, `error_cov_inv` and `tau_0_prior_cov_inv` are
     # on the data scale (matching `_bcf.predict`). Convert `resid` in and out of data
-    # units so the scalar Gibbs updates here and in `bcf_step_b` are
+    # units so the scalar Gibbs updates here and in `step_b` are
     # unit-consistent for any `resid_unit` (no-op when it is 1).
 
     if state.tau_0_prior_cov_inv is None:
@@ -149,7 +150,7 @@ def bcf_step_tau_0(key: Key[Array, ''], state: BCFState) -> BCFState:
 
 
 @named_call
-def bcf_step_tau(key: Key[Array, ''], state: BCFState) -> BCFState:
+def step_tau(key: Key[Array, ''], state: BCFState) -> BCFState:
     """Update the treatment effect forest and the prior precision of its sum of trees."""
     keys = split(key)
 
@@ -172,7 +173,7 @@ def bcf_step_tau(key: Key[Array, ''], state: BCFState) -> BCFState:
         swap_mu_tau_forests(state), resid=initial_resid_tau, prec_scale=jnp.square(b_z)
     )
 
-    # WORKAROUND(python<3.12): drop the casts like in `bcf_step_mu`
+    # WORKAROUND(python<3.12): drop the casts like in `step_mu`
     state = cast(BCFState, step_trees(keys.pop(), state))
     state = cast(BCFState, step_sum_trees_prior_cov_inv(keys.pop(), state))
 
@@ -223,7 +224,7 @@ def sample_gapped_normal(
 
 
 @named_call
-def bcf_step_b(key: Key[Array, ''], state: BCFState) -> BCFState:
+def step_b(key: Key[Array, ''], state: BCFState) -> BCFState:
     """Update the adaptive coding weights."""
     if state.b_prior_cov_inv is None:
         return state
@@ -234,7 +235,7 @@ def bcf_step_b(key: Key[Array, ''], state: BCFState) -> BCFState:
         b_z = coding_basis(state.b, state.trt)
 
         # partial residual removing current b effect, on the data scale (see
-        # `bcf_step_tau_0` about units)
+        # `step_tau_0` about units)
         tau_full = state.tau_0 + state.tau_X
         partial_resid = state.resid * state.resid_unit + tau_full * b_z
 
@@ -273,10 +274,11 @@ def bcf_step_b(key: Key[Array, ''], state: BCFState) -> BCFState:
 
 
 @jit(donate_argnums=(1,))
+@forbid_x64
 @split_key_for_chains
 @vmap_chains
 @float32_matmuls
-def bcf_step(key: Key[Array, ''], state: BCFState) -> BCFState:
+def step_bcf(key: Key[Array, ''], state: BCFState) -> BCFState:
     """
     Do one BCF MCMC step.
 
@@ -285,20 +287,23 @@ def bcf_step(key: Key[Array, ''], state: BCFState) -> BCFState:
     key
         A jax random key.
     state
-        A BCF mcmc state, as created by `init_bcf`.
+        A BCF MCMC state, as created by `init_bcf`.
 
     Returns
     -------
-    The new BCF mcmc state.
+    The new BCF MCMC state.
 
     Notes
     -----
     The memory of the input state is re-used for the output state, so the input
-    state can not be used any more after calling `bcf_step`. All this applies
+    state can not be used any more after calling `step_bcf`. All this applies
     outside of `jax.jit`.
+
+    To run the full MCMC, pass `step_bcf` to `bartz.mcmcloop.run_mcmc` as
+    ``step``, with `BCFBurninTrace` and `BCFMainTrace` as trace types.
     """
     keys = split(key, 4)
-    state = bcf_step_mu(keys.pop(), state)
-    state = bcf_step_tau_0(keys.pop(), state)
-    state = bcf_step_tau(keys.pop(), state)
-    return bcf_step_b(keys.pop(), state)
+    state = step_mu(keys.pop(), state)
+    state = step_tau_0(keys.pop(), state)
+    state = step_tau(keys.pop(), state)
+    return step_b(keys.pop(), state)

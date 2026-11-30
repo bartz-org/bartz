@@ -32,6 +32,7 @@ import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial, wraps
+from pathlib import Path
 from typing import Any, NamedTuple, ParamSpec, TypeVar
 
 import jax
@@ -505,6 +506,45 @@ def get_cpu_thread_count() -> int | None:
         return max(count, jax.local_device_count('cpu'))
     else:
         return None
+
+
+def get_available_cpu_count() -> int:
+    """Get the number of cpus the process can use, accounting for cgroup quotas."""
+    # WORKAROUND(python<3.13): keep only the `os.process_cpu_count()` branch
+    if sys.version_info >= (3, 13):
+        count = os.process_cpu_count()
+    elif hasattr(os, 'sched_getaffinity'):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count()
+    count = count or 1
+    quota = get_cgroup_cpu_quota()
+    if quota is not None:
+        count = min(count, math.ceil(quota))
+    return count
+
+
+def get_cgroup_cpu_quota(root: Path = Path('/sys/fs/cgroup')) -> float | None:
+    """Get the cpu quota of the cgroup of the process, `None` if unlimited.
+
+    Reads the root of the cgroup mount, which in a container is the container's
+    cgroup.
+    """
+    v2 = root / 'cpu.max'
+    v1 = root / 'cpu' / 'cpu.cfs_quota_us'
+    if v2.is_file():
+        quota, period = v2.read_text().split()
+    elif v1.is_file():
+        quota = v1.read_text().strip()
+        period = (root / 'cpu' / 'cpu.cfs_period_us').read_text()
+    else:
+        # no cpu controller, so no limit
+        quota, period = 'max', ''
+    # v2 writes 'max' and v1 writes -1 for no limit
+    if quota in ('max', '-1'):
+        return None
+    else:
+        return int(quota) / int(period)
 
 
 def is_key(x: object) -> TypeIs[Key[Array, ' *shape']]:

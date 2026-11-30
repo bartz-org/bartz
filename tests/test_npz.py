@@ -47,7 +47,7 @@ import pandas as pd
 import pytest
 from jax import numpy as jnp
 from jax import random, vmap
-from jaxtyping import Array, Float, Float32, UInt
+from jaxtyping import Array, Float, Float32, Real, UInt
 
 from bartz import Bart
 from bartz._jaxext import Module, minimal_unsigned_dtype, split
@@ -56,9 +56,18 @@ from bartz.debug._prior import sample_forest_structure
 from bartz.debug._traceconv import compress_leaf_tree
 from bartz.grove import node_to_leaf_index
 from bartz.npz import serializable
-from bartz.npz._npz import FORMAT_VERSION, META_KEY, Json, decode, load_npz, save_npz
+from bartz.npz._npz import (
+    FORMAT_VERSION,
+    META_KEY,
+    Json,
+    decode,
+    encode,
+    load_npz,
+    save_npz,
+)
 from bartz.npz._npz_upgrades import compress_leaf_indices, upgrade_bartz_0_14, z_test
 from bartz.npz._npz_upgrades import compress_leaf_tree as upgrade_compress_leaf_tree
+from bartz.prepcovars import RangeEvenBinner
 from tests.util import assert_array_equal, assert_close_matrices
 
 ARCHIVE_DIR = Path(__file__).parent / 'npz'
@@ -535,6 +544,73 @@ def test_upgrade_compress_leaf_indices(max_num_leaves: int, dtype: type) -> None
     indices = compress_leaf_indices(nodes, max_num_leaves)
     assert indices.dtype == minimal_unsigned_dtype(max_num_leaves - 1)
     assert_array_equal(indices, node_to_leaf_index(jnp.asarray(nodes)), strict=False)
+
+
+def range_even_archive(
+    x: Real[Array, 'p n'], max_bins: int
+) -> tuple[Json, dict[str, np.ndarray]]:
+    """Make the archive of a `RangeEvenBinner` as saved by bartz 0.14.
+
+    That is, with cutpoints also on the constant predictors.
+    """
+    arrays: dict[str, Array] = {}
+    root = encode(RangeEvenBinner(x, max_bins=max_bins), '', arrays)
+    old = {k: np.asarray(v) for k, v in arrays.items()}
+    old = dict(old, max_split=np.full_like(old['max_split'], max_bins - 1))
+    return root, old
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'c'),
+    [
+        (np.float32, 5.0),
+        (np.float32, -3.7),
+        (np.float32, 1e-20),
+        (np.float32, 0.0),
+        (np.int32, 7),
+    ],
+)
+def test_upgrade_range_even_constant(dtype: type, c: float) -> None:
+    """Check a `RangeEvenBinner` of bartz 0.14 bins its constant predictors as it did.
+
+    That is, the values up to the constant in the first bin, the others in the
+    last. The other predictors are left alone.
+    """
+    max_bins = 256
+    c = dtype(c)
+    x = jnp.array([[c, c, c], [0, 1, 2]], dtype)
+    root, old = range_even_archive(x, max_bins)
+    binner: Any = decode(*upgrade_bartz_0_14(root, old), set())
+
+    if np.issubdtype(dtype, np.integer):
+        points = (-(10**9), c - 1, c, c + 1, 10**9)
+    else:
+        # the conversion is approximate within ~1e-35 above a constant near zero
+        below = min(np.nextafter(c, -np.inf), c - 1e-30)
+        above = max(np.nextafter(c, np.inf), c + 1e-30)
+        points = (-np.inf, -1e30, below, c, above, 1e30, np.inf)
+    x_test = jnp.array([points, points], dtype)
+    expected = np.where(np.array(points, dtype) > c, max_bins - 1, 0)
+    assert_array_equal(binner.bin(x_test)[0, :], expected, strict=False)
+
+    assert_array_equal(binner._low, old['_low'])
+    assert_array_equal(binner._high[1:], old['_high'][1:])
+    assert_array_equal(binner.max_split, old['max_split'])
+
+
+def test_upgrade_range_even_constant_custom_class() -> None:
+    """Check a custom class like `RangeEvenBinner` is refused if it has a range to widen, else left alone."""
+    x = jnp.array([[5.0, 5.0], [0.0, 1.0]])
+    root, old = range_even_archive(x, 4)
+    subclass = dict(root, cls='Subclass')
+    with pytest.raises(ValueError, match=r"'Subclass'.+`_high` needs a conversion"):
+        upgrade_bartz_0_14(subclass, old)
+
+    # the current format, without cutpoints on the constant predictor
+    old = dict(old, max_split=np.array([0, 3], old['max_split'].dtype))
+    upgraded, arrays = upgrade_bartz_0_14(subclass, old)
+    assert upgraded == subclass
+    assert_array_equal(arrays['_high'], old['_high'])
 
 
 def test_bartz_0_13_stored_values() -> None:

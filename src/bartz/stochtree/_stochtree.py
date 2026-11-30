@@ -830,7 +830,14 @@ class BARTModel(BaseModel):
                 **kwargs.get('init_kw', {}),
             ),
         )
-        self._bart = Bart(**kwargs)
+        bart = Bart(**kwargs)
+        # predicting may raise, so do it before modifying the model
+        if x_test is None:
+            latent_test = None
+        else:
+            latent_test = bart.predict(x_test.T, kind=PredictKind.latent_samples)
+
+        self._bart = bart
         n_train, num_covariates = cov.X.shape
         self._store_settings(
             preprocessor=cov.preprocessor,
@@ -850,7 +857,7 @@ class BARTModel(BaseModel):
         self._store_outputs(
             num_covariates=num_covariates,
             sample_sigma2_leaf=mfp.sample_sigma2_leaf,
-            x_test=x_test,
+            latent_test=latent_test,
         )
 
     def _store_outputs(
@@ -858,7 +865,7 @@ class BARTModel(BaseModel):
         *,
         num_covariates: int,
         sample_sigma2_leaf: bool,
-        x_test: Real[Array, 'm p'] | None,
+        latent_test: Float32[Array, 'num_samples m'] | None,
     ) -> None:
         """Populate the public attributes specific to `BARTModel`."""
         self.num_covariates = num_covariates
@@ -867,13 +874,13 @@ class BARTModel(BaseModel):
 
         # cached outputs in stochtree's (n, num_samples) layout, original scale
         self.y_hat_train = self._predict_y_hat_internal('train')
-        if x_test is not None:
-            self.y_hat_test = self._predict_y_hat_internal(x_test.T)
+        if latent_test is not None:
+            self.y_hat_test = self._latent_to_y_hat(latent_test)
             self.n_test, _ = self.y_hat_test.shape
         else:
             self.y_hat_test = None
             self.n_test = 0
-        self.has_test = x_test is not None
+        self.has_test = latent_test is not None
 
         if self.sample_sigma2_global:
             sigma = self._bart.get_error_sdev()
@@ -1224,6 +1231,12 @@ class BARTModel(BaseModel):
     ) -> Float32[Array, 'm num_samples']:
         """Return predictions on the original outcome scale, layout ``(m, num_samples)``."""
         latent = self._bart.predict(x, kind=PredictKind.latent_samples)
+        return self._latent_to_y_hat(latent)
+
+    def _latent_to_y_hat(
+        self, latent: Float32[Array, 'num_samples m']
+    ) -> Float32[Array, 'm num_samples']:
+        """Convert the predictions of `Bart` to the original outcome scale."""
         if self.probit_outcome_model:
             # bartz integrates the binary offset into latent; result already on probit scale.
             return latent.T

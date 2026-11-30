@@ -429,6 +429,17 @@ def test_failed_sample_keeps_model(continuous_data: _Data, keys: split) -> None:
         )
     assert_array_equal(m.predict(data.X_test, terms='y_hat'), pred)
 
+    # this one fails after the MCMC
+    with jaxtyping_disabled(), pytest.raises(ValueError, match='Input format mismatch'):
+        m.sample(
+            X_train=data.X_train,
+            y_train=data.y_train,
+            X_test=data.X_test[:, :-1],
+            general_params={'random_seed': keys.pop()},
+            **_SAMPLE_KW,
+        )
+    assert_array_equal(m.predict(data.X_test, terms='y_hat'), pred)
+
 
 def test_missing_num_gfr_raises(continuous_data: _Data, keys: split) -> None:
     """`num_gfr` is keyword-only with no default; omitting it is a TypeError."""
@@ -2712,6 +2723,24 @@ def test_bcf_failed_sample_keeps_model(bcf_data: _BCFData, keys: split) -> None:
             data.pihat_train,
             data.y_train,
             data.pihat_train,
+            general_params={'random_seed': keys.pop()},
+            **_SAMPLE_KW,
+        )
+    assert_array_equal(m.predict(*test_args, terms='y_hat'), pred)
+
+    # this one fails after the MCMC
+    with (
+        jaxtyping_disabled(),
+        pytest.raises(ValueError, match='does not match x_train'),
+    ):
+        m.sample(
+            data.X_train,
+            data.Z_train,
+            data.y_train,
+            data.pihat_train,
+            X_test=data.X_test[:, :-1],
+            Z_test=data.Z_test,
+            propensity_test=data.pihat_test,
             general_params={'random_seed': keys.pop()},
             **_SAMPLE_KW,
         )

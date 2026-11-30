@@ -471,7 +471,12 @@ class BCFModel(BaseModel):
         kwargs = dict(
             kwargs, init_kw=dict(prior_kw['init_kw'], **bcf_kwargs.get('init_kw', {}))
         )
-        self._bcf = bcf(**kwargs)
+        _bcf = bcf(**kwargs)
+
+        # predicting may raise, so do it before modifying the model
+        terms_test = None if test is None else predict_terms(_bcf, *test)
+
+        self._bcf = _bcf
 
         # read the outcome scale back from `bcf`, which applied it
         y_bar = self._bcf.offset if is_probit else self._bcf._y_mean  # noqa: SLF001
@@ -501,29 +506,31 @@ class BCFModel(BaseModel):
         self.sample_tau_0 = tfp.sample_intercept
         self.sample_sigma2_leaf_mu = pfp.sample_sigma2_leaf
         self.sample_sigma2_leaf_tau = tfp.sample_sigma2_leaf
-        self._store_outputs(cov, Z, pihat, test)
+        self._store_outputs(cov, Z, pihat, terms_test)
 
     def _store_outputs(
         self,
         cov: Covariates,
         Z: Real[Array, ' n'],
         pihat: Float[Array, ' n'] | None,
-        test: tuple[Real[Array, 'm p'], Real[Array, ' m'], Float[Array, ' m'] | None]
+        terms_test: tuple[
+            Float32[Array, 'm num_samples'],
+            Float32[Array, 'm num_samples'],
+            Float32[Array, 'm num_samples'],
+        ]
         | None,
     ) -> None:
         """Populate the public attributes with the outputs of the MCMC."""
         self.mu_hat_train, self.tau_hat_train, self.y_hat_train = self._predict_terms(
             cov.X, Z, pihat
         )
-        if test is None:
+        if terms_test is None:
             self.mu_hat_test = self.tau_hat_test = self.y_hat_test = None
             self.n_test = 0
         else:
-            self.mu_hat_test, self.tau_hat_test, self.y_hat_test = self._predict_terms(
-                *test
-            )
+            self.mu_hat_test, self.tau_hat_test, self.y_hat_test = terms_test
             self.n_test, _ = self.y_hat_test.shape
-        self.has_test = test is not None
+        self.has_test = terms_test is not None
 
         trace = self._bcf._main_trace  # noqa: SLF001
         if self.sample_sigma2_global:
@@ -578,8 +585,7 @@ class BCFModel(BaseModel):
         Float32[Array, 'm ...'], Float32[Array, 'm ...'], Float32[Array, 'm ...']
     ]:
         """Return the prognostic function, the treatment effect, and the expected outcome, see `transform_prediction`."""
-        pred = self._bcf.predict(X, pihat_test=pihat)
-        return combine_terms(pred['mu'], pred['tau'], Z, scale, type_)
+        return predict_terms(self._bcf, X, Z, pihat, scale=scale, type_=type_)
 
     @overload
     def predict(
@@ -1172,6 +1178,20 @@ def forest_varprob(
         # like stochtree, weigh the propensity score as an original covariate
         # with default weights; `bcf` excludes it from the forests not using it
         return jnp.append(weights, 1.0 / cov.num_original)
+
+
+def predict_terms(
+    model: bcf,
+    X: Real[Array, 'm p'],
+    Z: Real[Array, ' m'],
+    pihat: Float[Array, ' m'] | None,
+    *,
+    scale: Literal['linear', 'probability'] = 'linear',
+    type_: Literal['posterior', 'mean'] = 'posterior',
+) -> tuple[Float32[Array, 'm ...'], Float32[Array, 'm ...'], Float32[Array, 'm ...']]:
+    """Predict with `model` the terms returned by `combine_terms`."""
+    pred = model.predict(X, pihat_test=pihat)
+    return combine_terms(pred['mu'], pred['tau'], Z, scale, type_)
 
 
 @jit(static_argnames=('scale', 'type_'))

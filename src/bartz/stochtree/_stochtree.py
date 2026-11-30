@@ -1557,7 +1557,10 @@ def prediction_interval(
 ) -> dict[str, Float32[Array, ' m']] | dict[str, dict[str, Float32[Array, ' m']]]:
     """Compute the posterior intervals of one or more predicted terms."""
     if isinstance(pred, Mapping):
-        return {k: posterior_interval(v, level) for k, v in pred.items()}
+        # some terms are the same array under two names
+        distinct = {id(v): v for v in pred.values()}
+        intervals = {i: posterior_interval(v, level) for i, v in distinct.items()}
+        return {k: dict(intervals[id(v)]) for k, v in pred.items()}
     else:
         return posterior_interval(pred, level)
 

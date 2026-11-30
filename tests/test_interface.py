@@ -2696,6 +2696,11 @@ class TestScore:
         ):
             bart.score(x, y, kind='mlpd_joint', level=0.9, error_scale=w)
 
+        with subtests.test('level out of range'):
+            for level in (0.0, 1.0, 95.0):
+                with pytest.raises(EQX_RUNTIME_ERRORS, match=r'`level` must be in'):
+                    bart.score(x, y, kind='coverage', target='latent', level=level)
+
         *_, m = y.shape
         with subtests.test('truth shape mismatch'), jaxtyping_disabled():
             with pytest.raises(ValueError, match=r'`truth` has shape'):
@@ -2873,6 +2878,11 @@ class TestPredict:
             pytest.raises(ValueError, match=r"kind='latent_var' does not use it"),
         ):
             bart.predict(x, kind='latent_var', level=0.9)
+
+        with subtests.test('level out of range'):
+            for level in (0.0, 1.0, 95.0):
+                with pytest.raises(EQX_RUNTIME_ERRORS, match=r'`level` must be in'):
+                    bart.predict(x, kind='latent_interval', level=level)
 
         if w is None:
             with (

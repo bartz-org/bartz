@@ -1109,8 +1109,8 @@ class Bart(Module):
         key
             Jax random key, required when ``kind='outcome_samples'``.
         level
-            The probability of the intervals with the ``*_interval`` kinds.
-            Required with them, and must be `None` with the other kinds.
+            The probability of the intervals with the ``*_interval`` kinds, in
+            (0, 1). Required with them, and must be `None` with the other kinds.
         error_scale
             Per-observation error scale. Used with the ``cond_*`` and
             ``outcome_*`` kinds, and with the ``mean*`` kinds if some outcome
@@ -1146,7 +1146,7 @@ class Bart(Module):
             msg = '`key` not specified'
             raise ValueError(msg)
         setting = f'kind={kind.value!r}'
-        check_level(level, used=kind in INTERVAL_PREDICTIONS, setting=setting)
+        level = check_level(level, used=kind in INTERVAL_PREDICTIONS, setting=setting)
         error_scale = self._process_error_scale_test(
             x_test, error_scale, basis=kind, setting=setting
         )
@@ -1240,8 +1240,8 @@ class Bart(Module):
         target
             The quantity to score. See `ScoreTarget` for details.
         level
-            The probability of the intervals with ``kind='coverage'``.
-            Required with it, and must be `None` with the other kinds.
+            The probability of the intervals with ``kind='coverage'``, in
+            (0, 1). Required with it, and must be `None` with the other kinds.
         error_scale
             Per-observation error scale, in the same format as in `predict`.
             Used with ``target='outcome'``, except by ``'mse'``, ``'rmse'``,
@@ -1265,7 +1265,7 @@ class Bart(Module):
         """
         kind = ScoreKind(kind)
         target = ScoreTarget(target)
-        self._check_score_args(kind, target, level)
+        level = self._check_score_args(kind, target, level)
 
         # `predict` processes and validates x_test
         latent = self.predict(x_test, kind=PredictKind.latent_samples)
@@ -1319,8 +1319,8 @@ class Bart(Module):
 
     def _check_score_args(
         self, kind: ScoreKind, target: ScoreTarget, level: FloatLike | None
-    ) -> None:
-        """Raise if `kind` does not apply to the model or `target`, or `level` to `kind`."""
+    ) -> Float[Array, ''] | None:
+        """Raise if `kind` does not apply to the model or `target`, and check `level`."""
         has_binary = self._mcmc_state.z is not None
         all_binary = has_binary and self._mcmc_state.binary_indices is None
         univariate = self._mcmc_state.y.ndim == 1
@@ -1353,7 +1353,7 @@ class Bart(Module):
             raise ValueError(msg)
 
         used = kind is ScoreKind.coverage
-        check_level(level, used=used, setting=f'kind={kind.value!r}')
+        return check_level(level, used=used, setting=f'kind={kind.value!r}')
 
     def _drop_device_info(self) -> 'Bart':
         """Return a copy of the model without device placement metadata.
@@ -2879,8 +2879,10 @@ def process_varprob(
     return blocked_max_split, log_s, filter_splitless_vars
 
 
-def check_level(level: FloatLike | None, *, used: bool, setting: str) -> None:
-    """Raise if `level` is missing when `used`, or specified when not."""
+def check_level(
+    level: FloatLike | None, *, used: bool, setting: str
+) -> Float[Array, ''] | None:
+    """Check `level` is in (0, 1) when `used`, and not specified otherwise."""
     msg = None
     if used and level is None:
         msg = f'{setting} requires `level`'
@@ -2888,6 +2890,12 @@ def check_level(level: FloatLike | None, *, used: bool, setting: str) -> None:
         msg = f'`level` must be `None` because {setting} does not use it'
     if msg is not None:
         raise ValueError(msg)
+    if level is not None:
+        level = jnp.asarray(level)
+        level = error_if(
+            level, ~((level > 0) & (level < 1)), '`level` must be in (0, 1)'
+        )
+    return level
 
 
 def allow_nans(nan_filled: bool) -> AbstractContextManager:

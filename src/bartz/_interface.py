@@ -1267,24 +1267,18 @@ class Bart(Module):
         target = ScoreTarget(target)
         level = self._check_score_args(kind, target, level)
 
-        # `predict` processes and validates x_test
-        latent = self.predict(x_test, kind=PredictKind.latent_samples)
-        _, *test_shape = latent.shape
-        *_, m = test_shape
-
-        # parse `error_scale`
         error_scale = self._process_error_scale_test(
             x_test,
             error_scale,
             basis=score_basis(kind, target),
             setting=f'kind={kind.value!r} and target={target.value!r}',
         )
-        if error_scale is not None and error_scale.shape[-1] != m:
-            msg = (
-                f'`error_scale` has {error_scale.shape[-1]} datapoints, but'
-                f' `x_test` has {m}.'
-            )
-            raise ValueError(msg)
+
+        # `predict` processes and validates x_test
+        latent = self.predict(x_test, kind=PredictKind.latent_samples)
+        _, *test_shape = latent.shape
+        if error_scale is not None:
+            check_length(error_scale, 'error_scale', latent, 'x_test')
 
         # parse `truth`
         truth = _process_response_input(truth)
@@ -1981,11 +1975,11 @@ def _process_response_input(
 
 
 def check_length(
-    a: Shaped[Array, '*k n'], a_name: str, x: Shaped[Array, 'p m'], x_name: str
+    a: Shaped[Array, '*k n'], a_name: str, x: Shaped[Array, '*p m'], x_name: str
 ) -> None:
-    """Check that `a`, named `a_name`, has a datapoint per column of `x`, named `x_name`."""
+    """Check that `a` and `x`, named `a_name` and `x_name`, have as many datapoints on the last axis."""
     *_, n = a.shape
-    _, m = x.shape
+    *_, m = x.shape
     if n != m:
         msg = f'`{a_name}` has {n} datapoints, but `{x_name}` has {m}.'
         raise ValueError(msg)

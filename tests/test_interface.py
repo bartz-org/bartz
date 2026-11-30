@@ -71,7 +71,7 @@ from jax import numpy as jnp
 from jax.scipy.special import ndtr
 from jax.sharding import Mesh
 from jax.tree_util import KeyPath, keystr
-from jax.typing import DTypeLike
+from jax.typing import ArrayLike, DTypeLike
 from jaxtyping import Array, Bool, Float, Float32, Int32, Key, PyTree, Real, Shaped
 from numpy.testing import assert_array_less
 from pytest import CaptureFixture, FixtureRequest  # noqa: PT013
@@ -262,20 +262,48 @@ class BartKW(NamedTuple):
     def w_for_predict(
         self, kind: str, *, on_train: bool
     ) -> Float32[Array, ' m'] | Float32[Array, 'k m'] | None:
-        """Return the `w` to pass to `Bart.predict`, or `None`, given kind and target.
+        """Return the `w` to pass to `Bart.predict`, or `None`, given the kind.
 
-        On new test data error scales are needed for outcome samples (any
-        outcome type) and for the mean of binary outcomes; on the training data
-        they are supplied automatically, so `None` is returned.
+        On new test data error scales are needed for the conditional
+        distribution and the outcome (any outcome type), and for the mean of
+        binary outcomes; on the training data they are supplied automatically,
+        so `None` is returned.
         """
-        if on_train:
+        quantity, *_ = kind.split('_', maxsplit=1)  # latent, mean, cond, or outcome
+        if on_train or quantity == 'latent':
             return None
-        elif kind == 'outcome_samples' or (
-            self.any_binary and kind in ('mean', 'mean_samples')
-        ):
-            return self.w_test
+        elif quantity == 'mean':
+            return self.w_test if self.any_binary else None
         else:
-            return None
+            return self.w_test
+
+    def predict_kw(
+        self, kind: str, *, on_train: bool, key: Key[Array, ''] | None = None
+    ) -> dict:
+        """Return the arguments of `Bart.predict` other than `x_test`, given the kind."""
+        kw: dict = dict(
+            kind=kind, error_scale=self.w_for_predict(kind, on_train=on_train)
+        )
+        if kind == 'outcome_samples':
+            kw = dict(kw, key=key)
+        if kind.endswith('_interval'):
+            kw = dict(kw, level=0.9)
+        return kw
+
+    def predict_shape(self, kind: str, m: int) -> tuple[int, ...]:
+        """Return the shape of the output of `Bart.predict` at `m` points."""
+        k = self.kshape
+        if kind.endswith('_cov_samples'):
+            out = (self.ndpost, *k, *k, m)
+        elif kind.endswith('_samples'):
+            out = (self.ndpost, *k, m)
+        elif kind.endswith('_cov'):
+            out = (*k, *k, m)
+        elif kind.endswith('_interval'):
+            out = (2, *k, m)
+        else:
+            out = (*k, m)
+        return out
 
     def score_uses_w(self, kind: str, target: str = 'outcome') -> bool:
         """Whether `Bart.score` uses the error scales with `kind` and `target`."""
@@ -1484,15 +1512,13 @@ def test_outcome_samples_error_scale(keys: split) -> None:
 def _assert_predictions_finite(bart: Bart, bkw: BartKW, keys: split) -> None:
     """Assert every prediction kind is finite, on train and test predictors."""
     for x_test, on_train in (('train', True), (bkw.x_test, False)):
-        for kind in ('mean', 'mean_samples', 'latent_samples'):
-            w = bkw.w_for_predict(kind, on_train=on_train)
-            pred = bart.predict(x_test, kind=kind, error_scale=w)
+        for kind in PredictKind:
+            kw = bkw.predict_kw(kind.value, on_train=on_train, key=keys.pop())
+            pred = bart.predict(x_test, **kw)
+            # the outcome interval is NaN by design on binary components
+            if kind is PredictKind.outcome_interval:
+                pred = jnp.where(bkw.binary_mask[..., None], 0.0, pred)
             assert jnp.all(jnp.isfinite(pred)), (x_test, kind)
-        w = bkw.w_for_predict('outcome_samples', on_train=on_train)
-        out = bart.predict(
-            x_test, kind='outcome_samples', error_scale=w, key=keys.pop()
-        )
-        assert jnp.all(jnp.isfinite(out)), (x_test, 'outcome_samples')
     # error sdev is NaN by design for binary components, so only check it
     # when there are none
     if not bkw.any_binary:
@@ -1618,26 +1644,13 @@ def test_output_shapes(bkw: BartKW, keys: split) -> None:
 
     assert bart.offset.shape == k
 
-    assert bart.predict('train', kind='mean_samples').shape == (ndpost, *k, bkw.n)
-    assert bart.predict('train', kind='mean').shape == (*k, bkw.n)
-    assert bart.predict('train', kind='latent_samples').shape == (ndpost, *k, bkw.n)
-    assert bart.predict('train', kind='outcome_samples', key=keys.pop()).shape == (
-        ndpost,
-        *k,
-        bkw.n,
-    )
-
-    mean_w = bkw.w_for_predict('mean', on_train=False)
-    assert bart.predict(bkw.x_test, kind='mean_samples', error_scale=mean_w).shape == (
-        ndpost,
-        *k,
-        m,
-    )
-    assert bart.predict(bkw.x_test, kind='mean', error_scale=mean_w).shape == (*k, m)
-    assert bart.predict(bkw.x_test, kind='latent_samples').shape == (ndpost, *k, m)
-    assert bart.predict(
-        bkw.x_test, kind='outcome_samples', error_scale=bkw.w_test, key=keys.pop()
-    ).shape == (ndpost, *k, m)
+    for kind in PredictKind:
+        kw_train = bkw.predict_kw(kind.value, on_train=True, key=keys.pop())
+        shape = bkw.predict_shape(kind.value, bkw.n)
+        assert bart.predict('train', **kw_train).shape == shape, kind
+        kw_test = bkw.predict_kw(kind.value, on_train=False, key=keys.pop())
+        shape = bkw.predict_shape(kind.value, m)
+        assert bart.predict(bkw.x_test, **kw_test).shape == shape, kind
 
     with debug_nans(False):
         assert bart.get_error_sdev().shape == (ndpost, *k)
@@ -1666,13 +1679,9 @@ def test_output_types(bkw: BartKW, keys: split) -> None:
 
     assert bart.offset.dtype == jnp.float32
     assert isinstance(bart.n_save, int)
-    assert bart.predict('train', kind='mean').dtype == jnp.float32
-    assert bart.predict('train', kind='mean_samples').dtype == jnp.float32
-    assert bart.predict('train', kind='latent_samples').dtype == jnp.float32
-    assert (
-        bart.predict('train', kind='outcome_samples', key=keys.pop()).dtype
-        == jnp.float32
-    )
+    for kind in PredictKind:
+        kw_train = bkw.predict_kw(kind.value, on_train=True, key=keys.pop())
+        assert bart.predict('train', **kw_train).dtype == jnp.float32, kind
     assert bart.get_latent_prec().dtype == jnp.float32
     with debug_nans(False):
         assert bart.get_error_sdev().dtype == jnp.float32
@@ -2207,13 +2216,27 @@ def test_predict(bkw: BartKW) -> None:
     )
 
 
-class ScoreReference:
-    """Float64 reference implementation of `Bart.score` on the test set of `bkw`.
+def assert_close_with_nans(
+    actual: Float[ArrayLike, '*shape'], desired: Float[ArrayLike, '*shape'], rtol: float
+) -> None:
+    """Check `actual` and `desired` have NaN at the same places, and are close elsewhere."""
+    nan = numpy.isnan(desired)
+    assert_array_equal(numpy.isnan(actual), nan)
+    assert_close_matrices(
+        numpy.where(nan, 0.0, actual),
+        numpy.where(nan, 0.0, desired),
+        rtol=rtol,
+        reduce_rank=True,
+    )
+
+
+class Reference:
+    """Float64 reference of `Bart.score` and `Bart.predict` on the test set of `bkw`.
 
     The arrays are in the multivariate layout, with k = 1 if univariate.
     """
 
-    # set level to such that, with ndpost = 100, ndpost * (1 - level) / 2 is an
+    # set level such that, with ndpost = 100, ndpost * (1 - level) / 2 is an
     # integer, where a discontinuous definition of the quantiles of the samples
     # would be sensitive to the rounding of `level`
     level = 0.9
@@ -2269,15 +2292,28 @@ class ScoreReference:
         actual = numpy.asarray(actual, numpy.float64)
         if bkw.k is None and not kind.endswith('_joint') and kind != 'logloss':
             desired = desired.squeeze(1 if kind.startswith('loglik') else 0)
-        assert actual.shape == desired.shape
-        nan = numpy.isnan(desired)
-        assert_array_equal(numpy.isnan(actual), nan)
-        assert_close_matrices(
-            numpy.where(nan, 0.0, actual),
-            numpy.where(nan, 0.0, desired),
-            rtol=rtol,
-            reduce_rank=True,
+        assert_close_with_nans(actual, desired, rtol)
+
+    def check_predict(
+        self,
+        kind: str,
+        desired: Float[numpy.ndarray, '*shape'],
+        rtol: float,
+        *,
+        level: float | None = None,
+    ) -> None:
+        """Compare `Bart.predict` with `desired`, in the multivariate layout."""
+        bkw = self.bkw
+        actual = self.bart.predict(
+            bkw.x_test,
+            kind=kind,
+            level=level,
+            error_scale=bkw.w_for_predict(kind, on_train=False),
         )
+        actual = numpy.asarray(actual, numpy.float64)
+        if bkw.k is None:
+            desired = desired.squeeze((-3, -2) if '_cov' in kind else -2)
+        assert_close_with_nans(actual, desired, rtol)
 
     def loglik_joint(self) -> Float[numpy.ndarray, 'ndpost m']:
         """Log likelihood with the covariance of the continuous components."""
@@ -2369,15 +2405,79 @@ class ScoreReference:
         lo, hi = self.bounds(j, i)
         return optimize.brentq(lambda t: self.cdf(j, i, t) - p, lo, hi, xtol=1e-12)
 
-    def coverage(self) -> Float[numpy.ndarray, ' k']:
-        """Coverage by root-finding the quantiles of the predictive distribution."""
-        covered = numpy.zeros((self.k, self.m), bool)
+    def outcome_interval(self) -> Float[numpy.ndarray, '2 k m']:
+        """Interval between the quantiles of the predictive distribution."""
+        out = numpy.full((2, self.k, self.m), numpy.nan)
         for j in numpy.flatnonzero(~self.binary).tolist():
             for i in range(self.m):
-                q_lo = self.quantile(j, i, self.tail)
-                q_hi = self.quantile(j, i, 1 - self.tail)
-                covered[j, i] = q_lo <= self.y[j, i] <= q_hi
+                out[0, j, i] = self.quantile(j, i, self.tail)
+                out[1, j, i] = self.quantile(j, i, 1 - self.tail)
+        return out
+
+    def coverage(self) -> Float[numpy.ndarray, ' k']:
+        """Coverage by root-finding the quantiles of the predictive distribution."""
+        lo, hi = self.outcome_interval()
+        covered = (lo <= self.y) & (self.y <= hi)
         return numpy.where(self.binary, numpy.nan, covered.mean(-1))
+
+    @staticmethod
+    def sample_interval(
+        samples: Float[numpy.ndarray, 'ndpost k m'], level: float
+    ) -> Float[numpy.ndarray, '2 k m']:
+        """Interval between the 'hazen' quantiles of the samples."""
+        tail = (1 - level) / 2
+        return numpy.quantile(samples, [tail, 1 - tail], axis=0, method='hazen')
+
+    def cond_cov_samples(self) -> Float[numpy.ndarray, 'ndpost k k m']:
+        """Covariance of the outcome given the parameters."""
+        out = numpy.empty((self.ndpost, self.k, self.k, self.m))
+        for i in range(self.m):
+            scale = numpy.diag(self.w[:, i])
+            out[..., i] = scale @ self.cov @ scale
+        p = self.mean_samples
+        binary = numpy.flatnonzero(self.binary)
+        out[:, binary, :, :] = 0
+        out[:, :, binary, :] = 0
+        out[:, binary, binary, :] = (p * (1 - p))[:, binary, :]
+        return out
+
+    def moments(self) -> dict[str, Float[numpy.ndarray, '*shape']]:
+        """Compute the kinds of `Bart.predict` with means and covariances."""
+        cond_cov_samples = self.cond_cov_samples()
+        cond_var_samples = numpy.einsum('...jjm->...jm', cond_cov_samples)
+        out = dict(
+            latent_mean=self.latent.mean(0),
+            mean=self.mean_samples.mean(0),
+            cond_cov_samples=cond_cov_samples,
+            cond_var_samples=cond_var_samples,
+            cond_sdev_samples=numpy.sqrt(cond_var_samples),
+        )
+
+        cov = {}
+        for quantity, samples in [('latent', self.latent), ('mean', self.mean_samples)]:
+            cov[quantity] = numpy.stack(
+                [
+                    numpy.cov(samples[:, :, i], rowvar=False, bias=True).reshape(
+                        self.k, self.k
+                    )
+                    for i in range(self.m)
+                ],
+                axis=-1,
+            )
+        cov['cond'] = cond_cov_samples.mean(0)
+        cov['outcome'] = cov['cond'] + cov['mean']
+
+        for quantity, c in cov.items():
+            var = numpy.einsum('jjm->jm', c)
+            out = dict(
+                out,
+                **{
+                    f'{quantity}_cov': c,
+                    f'{quantity}_var': var,
+                    f'{quantity}_sdev': numpy.sqrt(var),
+                },
+            )
+        return out
 
     def sample_scores(
         self, samples: Float[numpy.ndarray, 'ndpost k m'], key: Key[Array, '']
@@ -2408,9 +2508,7 @@ class ScoreReference:
             for i in range(self.m):
                 pit[j, i] = numpy.interp(t[j, i], xs[:, j, i], probs, left=0, right=1)
 
-        lo, hi = numpy.quantile(
-            samples, [self.tail, 1 - self.tail], axis=0, method='hazen'
-        )
+        lo, hi = self.sample_interval(samples, self.level)
         coverage = ((lo <= t) & (t <= hi)).mean(-1)
         assert numpy.all((coverage > 0) & (coverage < 1))
 
@@ -2486,7 +2584,7 @@ class TestScore:
     def test_density(self, bkw: BartKW, subtests: SubTests) -> None:
         """Check the density kinds against a float64 reference."""
         bart = Bart(**bkw.kw)
-        ref = ScoreReference(bart, bkw)
+        ref = Reference(bart, bkw)
         variants = {'_joint': ref.loglik_joint(), '_marginal': ref.loglik_marginal()}
         if bkw.k is None:
             variants[''] = variants['_marginal']
@@ -2510,7 +2608,7 @@ class TestScore:
     def test_outcome(self, bkw: BartKW, subtests: SubTests) -> None:
         """Check non-density kinds on the outcome against a float64 reference."""
         bart = Bart(**bkw.kw)
-        ref = ScoreReference(bart, bkw)
+        ref = Reference(bart, bkw)
         mse = ref.mse()
 
         with subtests.test('mse'):
@@ -2536,7 +2634,7 @@ class TestScore:
     ) -> None:
         """Check the kinds on the mean or latent against a float64 reference."""
         bart = Bart(**bkw.kw)
-        ref = ScoreReference(bart, bkw)
+        ref = Reference(bart, bkw)
         samples = ref.mean_samples if target == 'mean' else ref.latent
         truth, scores = ref.sample_scores(samples, keys.pop())
         for kind, (desired, rtol) in scores.items():
@@ -2665,6 +2763,142 @@ class TestScore:
                 )
 
 
+class TestPredict:
+    """Tests of the kinds of `Bart.predict` that summarize the posterior."""
+
+    def test_moments(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Check the means and covariances against a float64 reference."""
+        bart = Bart(**bkw.kw)
+        ref = Reference(bart, bkw)
+        moments = ref.moments()
+        for kind, desired in moments.items():
+            with subtests.test(kind):
+                ref.check_predict(kind, desired, 1e-5)
+
+        if bkw.any_binary:
+            with subtests.test('binary outcome_var'):
+                p = ref.mean_samples.mean(0)
+                binary = ref.binary[:, None]
+                desired = numpy.where(binary, p * (1 - p), moments['outcome_var'])
+                ref.check_predict('outcome_var', desired, 1e-5)
+
+    def test_sample_intervals(self, bkw: BartKW, subtests: SubTests) -> None:
+        """Check the intervals of the latent and the mean against numpy."""
+        bart = Bart(**bkw.kw)
+        ref = Reference(bart, bkw)
+        # with ndpost = 50 or 100, levels 0.8 and 0.9 put an integer number of
+        # samples in some tail, see `Reference.level`
+        for level in (0.5, 0.8, ref.level):
+            for quantity, samples in [
+                ('latent', ref.latent),
+                ('mean', ref.mean_samples),
+            ]:
+                kind = f'{quantity}_interval'
+                with subtests.test(kind, level=level):
+                    desired = ref.sample_interval(samples, level)
+                    ref.check_predict(kind, desired, 1e-6, level=level)
+
+    def test_outcome_interval(self, bkw: BartKW) -> None:
+        """Check the interval of the outcome against float64 root finding."""
+        bart = Bart(**bkw.kw)
+        ref = Reference(bart, bkw)
+        desired = ref.outcome_interval()
+        ref.check_predict('outcome_interval', desired, 1e-5, level=ref.level)
+
+    def test_coverage(self, bkw: BartKW, keys: split, subtests: SubTests) -> None:
+        """`Bart.score` coverage is the fraction of truths in the predicted intervals."""
+        bart = Bart(**bkw.kw)
+        ref = Reference(bart, bkw)
+        x = bkw.x_test
+        targets = dict(
+            latent=ref.sample_scores(ref.latent, keys.pop())[0],
+            mean=ref.sample_scores(ref.mean_samples, keys.pop())[0],
+        )
+        if not bkw.all_binary:
+            targets = dict(targets, outcome=bkw.y_test)
+
+        for level in (0.8, 0.9):
+            for target, truth in targets.items():
+                with subtests.test(target, level=level):
+                    interval = bart.predict(
+                        x,
+                        kind=f'{target}_interval',
+                        level=level,
+                        error_scale=bkw.w_for_predict(target, on_train=False),
+                    )
+                    lo, hi = interval
+                    inside = ((lo <= truth) & (truth <= hi)).mean(-1)
+                    if target == 'outcome':
+                        desired = jnp.where(bkw.binary_mask, jnp.nan, inside)
+                    else:
+                        desired = inside
+                    uses_w = bkw.score_uses_w('coverage', target)
+                    coverage = bart.score(
+                        x,
+                        truth,
+                        kind='coverage',
+                        target=target,
+                        level=level,
+                        error_scale=bkw.w_test if uses_w else None,
+                    )
+                    assert_close_with_nans(coverage, desired, 1e-6)
+
+    def test_train(self, bkw: BartKW) -> None:
+        """Predicting on 'train' matches predicting on the training predictors as new data."""
+        kw = bkw.kw
+        bart = Bart(**kw)
+        rtol = condp(bart._mcmc_state.forest.leaf_tree, 1e-4, 1e-3)
+        for kind in ('mean_cov', 'cond_var', 'outcome_sdev', 'outcome_interval'):
+            level = 0.9 if kind.endswith('_interval') else None
+            uses_w = bkw.w_for_predict(kind, on_train=False) is not None
+            error_scale = kw['error_scale'] if uses_w else None
+            assert_close_with_nans(
+                bart.predict('train', kind=kind, level=level),
+                bart.predict(
+                    kw['x_train'], kind=kind, level=level, error_scale=error_scale
+                ),
+                rtol,
+            )
+
+    def test_errors(self, bkw: BartKW, keys: split, subtests: SubTests) -> None:
+        """Check the errors on invalid `level` and `error_scale`."""
+        bart = Bart(**bkw.kw)
+        x, w = bkw.x_test, bkw.w_test
+        _, m = x.shape
+
+        with subtests.test('level required'):
+            for kind in ('latent_interval', 'mean_interval', 'outcome_interval'):
+                error_scale = bkw.w_for_predict(kind, on_train=False)
+                with pytest.raises(
+                    ValueError, match=rf"kind='{kind}' requires `level`"
+                ):
+                    bart.predict(x, kind=kind, error_scale=error_scale)
+
+        with (
+            subtests.test('level not used'),
+            pytest.raises(ValueError, match=r"kind='latent_var' does not use it"),
+        ):
+            bart.predict(x, kind='latent_var', level=0.9)
+
+        if w is None:
+            with (
+                subtests.test('error_scale not allowed'),
+                pytest.raises(ValueError, match=r'fit without `error_scale`'),
+            ):
+                bart.predict(x, kind='cond_var', error_scale=jnp.ones(m))
+        else:
+            with subtests.test('error_scale required or not used'):
+                for kind in PredictKind:
+                    if bkw.w_for_predict(kind.value, on_train=False) is None:
+                        error_scale, match = w, r'does not depend on it'
+                    else:
+                        error_scale, match = None, r'is required because'
+                    kw = bkw.predict_kw(kind.value, on_train=False, key=keys.pop())
+                    kw: dict = dict(kw, error_scale=error_scale)
+                    with pytest.raises(ValueError, match=match):
+                        bart.predict(x, **kw)
+
+
 @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
 # see `assert_identical_bart`
 def test_precompute_predict_train(bkw: BartKW, subtests: SubTests) -> None:
@@ -2680,14 +2914,15 @@ def test_precompute_predict_train(bkw: BartKW, subtests: SubTests) -> None:
     # can flip a thresholded 0/1 draw, which is not an approximate mismatch
     leaf_tree = bart_off._mcmc_state.forest.leaf_tree
     rtol = condp(leaf_tree, 1e-5, condf(leaf_tree, 1e-4, 1e-3))
-    for kind in ('latent_samples', 'mean', 'mean_samples'):
-        with subtests.test('predict', kind=kind):
-            assert_close_matrices(
-                bart_on.predict('train', kind=kind),
-                bart_off.predict('train', kind=kind),
-                rtol=rtol,
-                reduce_rank=True,
-            )
+    for kind in PredictKind:
+        if kind is not PredictKind.outcome_samples:
+            with subtests.test('predict', kind=kind.value):
+                kw = bkw.predict_kw(kind.value, on_train=True)
+                assert_close_with_nans(
+                    bart_on.predict('train', **kw),
+                    bart_off.predict('train', **kw),
+                    rtol=rtol,
+                )
 
 
 def test_count_prec_tree_caches_valid(bkw: BartKW, subtests: SubTests) -> None:
@@ -3738,14 +3973,14 @@ def test_sharding(bkw: BartKW, keys: split) -> None:
     check = partial(check_chains_data_sharding, mesh=mesh)
 
     for kind in PredictKind:
-        extra: dict = {'key': keys.pop()} if kind is PredictKind.outcome_samples else {}
-        # the mean collapses the chain axis; the other kinds keep it
-        chains = kind is not PredictKind.mean
-        yhat_train = bart.predict('train', kind=kind, **extra)
+        # the samples keep the chain axis; the summaries collapse it
+        chains = kind.value.endswith('_samples')
+        kw_train = bkw.predict_kw(kind.value, on_train=True, key=keys.pop())
+        yhat_train = bart.predict('train', **kw_train)
         check(yhat_train, chains=chains, data=True)
 
-        extra['error_scale'] = bkw.w_for_predict(kind.value, on_train=False)
-        yhat_test = bart.predict(bkw.x_test, kind=kind, **extra)
+        kw_test = bkw.predict_kw(kind.value, on_train=False, key=keys.pop())
+        yhat_test = bart.predict(bkw.x_test, **kw_test)
         check(yhat_test, chains=chains, data=True)
 
     assert bart.offset.is_fully_replicated

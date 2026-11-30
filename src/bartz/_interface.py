@@ -26,7 +26,7 @@
 
 import pickle
 from collections.abc import Collection, Hashable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from enum import Enum
 from functools import cached_property
@@ -102,27 +102,261 @@ from bartz.prepcovars import Binner, BinnerFactory, UniqueQuantileBinner
 
 
 class PredictKind(Enum):
-    """Kind of output of `Bart.predict`."""
+    R"""Kind of output of `Bart.predict`.
 
-    mean = 'mean'
-    """The posterior mean of the conditional mean, shape ``(m,)`` (or
-    ``(k, m)`` for multivariate regression)."""
+    The shapes are for multivariate outcomes with ``k`` components, at ``m``
+    test points, with ``ndpost = num_chains * n_save`` posterior samples. For
+    univariate outcomes, drop the ``k`` axes. The kinds ending in
+    ``_samples`` have a value for each posterior sample, the others summarize
+    the posterior. The covariances are across the outcome components, at each
+    test point. The intervals have the lower and upper bounds along the first
+    axis.
 
-    mean_samples = 'mean_samples'
-    """Per-sample conditional mean, shape ``(num_chains * n_save, m)``
-    (or ``(num_chains * n_save, k, m)``). For binary regression, this is
-    the probit-transformed sum-of-trees, divided by the error scale `w`
-    first if the model is heteroskedastic."""
-
-    outcome_samples = 'outcome_samples'
-    """Samples of the outcome variable, shape ``(num_chains * n_save,
-    m)`` (or ``(num_chains * n_save, k, m)``). For binary regression,
-    these are Bernoulli draws. For continuous regression, these are
-    Gaussian draws with the posterior noise variance."""
+    In the formulas, :math:`s = 1, \ldots, S` indexes the posterior samples,
+    :math:`f_s` is the latent sum of trees at a test point, :math:`\mu_s` and
+    :math:`\Sigma_s` are the mean and covariance of the outcome given the
+    parameters in sample :math:`s`, and a bar denotes the average over the
+    samples, e.g., :math:`\bar f = \frac1S \sum_{s=1}^S f_s`.
+    """
 
     latent_samples = 'latent_samples'
-    """Raw sum-of-trees values, shape ``(num_chains * n_save, m)`` (or
-    ``(num_chains * n_save, k, m)``)."""
+    R"""Shape ``(ndpost, k, m)``.
+
+    The latent sum of trees :math:`f_s`. On continuous components, it's the
+    conditional mean of the outcome; on binary components, it's the probit of
+    the probability of 1, times the error scale.
+    """
+
+    latent_mean = 'latent_mean'
+    R"""Shape ``(k, m)``.
+
+    Posterior mean of `PredictKind.latent_samples`.
+
+    .. math::
+        \bar f
+    """
+
+    latent_cov = 'latent_cov'
+    R"""Shape ``(k, k, m)``.
+
+    Posterior covariance of `PredictKind.latent_samples`, i.e., the
+    covariance of their empirical distribution.
+
+    .. math::
+        \frac1S \sum_{s=1}^S (f_s - \bar f) (f_s - \bar f)^T
+    """
+
+    latent_var = 'latent_var'
+    """Shape ``(k, m)``.
+
+    The diagonal of `PredictKind.latent_cov`.
+    """
+
+    latent_sdev = 'latent_sdev'
+    """Shape ``(k, m)``.
+
+    The square root of `PredictKind.latent_var`.
+    """
+
+    latent_interval = 'latent_interval'
+    """Shape ``(2, k, m)``.
+
+    Equal-tailed interval with probability `level` of
+    `PredictKind.latent_samples`, i.e., their quantiles at ``(1 - level) / 2``
+    and ``(1 + level) / 2`` as computed by
+    ``numpy.quantile(..., method='hazen')``. ``Bart.score(..., kind='coverage',
+    target='latent')`` is the fraction of truths inside the interval.
+    """
+
+    mean_samples = 'mean_samples'
+    R"""Shape ``(ndpost, k, m)``.
+
+    The conditional mean of the outcome :math:`\mu_s`. On continuous
+    components, it's `PredictKind.latent_samples`; on binary components, it's
+    the probability of 1, :math:`\Phi(f_s / w)` with :math:`w` the error
+    scale.
+    """
+
+    mean = 'mean'
+    R"""Shape ``(k, m)``.
+
+    Posterior mean of `PredictKind.mean_samples`, which is also the mean of
+    the posterior predictive distribution of the outcome.
+
+    .. math::
+        \bar \mu
+    """
+
+    mean_cov = 'mean_cov'
+    R"""Shape ``(k, k, m)``.
+
+    Posterior covariance of `PredictKind.mean_samples`, see
+    `PredictKind.latent_cov`.
+
+    .. math::
+        \frac1S \sum_{s=1}^S (\mu_s - \bar \mu) (\mu_s - \bar \mu)^T
+    """
+
+    mean_var = 'mean_var'
+    """Shape ``(k, m)``.
+
+    The diagonal of `PredictKind.mean_cov`.
+    """
+
+    mean_sdev = 'mean_sdev'
+    """Shape ``(k, m)``.
+
+    The square root of `PredictKind.mean_var`.
+    """
+
+    mean_interval = 'mean_interval'
+    """Shape ``(2, k, m)``.
+
+    `PredictKind.latent_interval` of `PredictKind.mean_samples`.
+    ``Bart.score(..., kind='coverage', target='mean')`` is the fraction of
+    truths inside the interval.
+    """
+
+    cond_cov_samples = 'cond_cov_samples'
+    R"""Shape ``(ndpost, k, k, m)``.
+
+    The conditional covariance of the outcome :math:`\Sigma_s`. On continuous
+    components, it's the covariance of the error, scaled by the error scales;
+    binary components are independent of the others, with variance
+    :math:`\mu_s (1 - \mu_s)`.
+    """
+
+    cond_var_samples = 'cond_var_samples'
+    """Shape ``(ndpost, k, m)``.
+
+    The diagonal of `PredictKind.cond_cov_samples`.
+    """
+
+    cond_sdev_samples = 'cond_sdev_samples'
+    """Shape ``(ndpost, k, m)``.
+
+    The square root of `PredictKind.cond_var_samples`.
+    """
+
+    cond_cov = 'cond_cov'
+    R"""Shape ``(k, k, m)``.
+
+    Posterior mean of `PredictKind.cond_cov_samples`.
+
+    .. math::
+        \bar \Sigma
+    """
+
+    cond_var = 'cond_var'
+    """Shape ``(k, m)``.
+
+    The diagonal of `PredictKind.cond_cov`.
+    """
+
+    cond_sdev = 'cond_sdev'
+    """Shape ``(k, m)``.
+
+    The square root of `PredictKind.cond_var`, which differs from the
+    posterior mean of `PredictKind.cond_sdev_samples`.
+    """
+
+    outcome_samples = 'outcome_samples'
+    """Shape ``(ndpost, k, m)``.
+
+    Draws of the outcome from its conditional distribution in each posterior
+    sample, i.e., a sample of the posterior predictive distribution. Requires
+    `key`.
+    """
+
+    outcome_cov = 'outcome_cov'
+    R"""Shape ``(k, k, m)``.
+
+    Covariance of the posterior predictive distribution of the outcome, the
+    sum of `PredictKind.cond_cov` and `PredictKind.mean_cov` by the law of
+    total covariance.
+
+    .. math::
+        \bar \Sigma
+        + \frac1S \sum_{s=1}^S (\mu_s - \bar \mu) (\mu_s - \bar \mu)^T
+    """
+
+    outcome_var = 'outcome_var'
+    R"""Shape ``(k, m)``.
+
+    The diagonal of `PredictKind.outcome_cov`. On binary components, it's
+    :math:`\bar \mu (1 - \bar \mu)`.
+    """
+
+    outcome_sdev = 'outcome_sdev'
+    """Shape ``(k, m)``.
+
+    The square root of `PredictKind.outcome_var`.
+    """
+
+    outcome_interval = 'outcome_interval'
+    R"""Shape ``(2, k, m)``, NaN on binary components.
+
+    Equal-tailed interval with probability `level` of the posterior
+    predictive distribution of the outcome, i.e., of the mixture of the
+    conditional distributions in the posterior samples. The bounds are its
+    exact quantiles, computed by root finding rather than from
+    `PredictKind.outcome_samples`. ``Bart.score(..., kind='coverage')`` is the
+    fraction of truths inside the interval.
+
+    .. math::
+        \left[F^{-1}\left(\frac{1 - \mathtt{level}}2\right),
+        F^{-1}\left(\frac{1 + \mathtt{level}}2\right)\right], \qquad
+        F(t) = \frac1S \sum_{s=1}^S \Phi\left(\frac{t - f_s}{\sigma_s}\right)
+
+    where :math:`\sigma_s^2` is the diagonal entry of :math:`\Sigma_s`.
+    """
+
+
+# groups of predict kinds
+LATENT_PREDICTIONS = (
+    PredictKind.latent_samples,
+    PredictKind.latent_mean,
+    PredictKind.latent_cov,
+    PredictKind.latent_var,
+    PredictKind.latent_sdev,
+    PredictKind.latent_interval,
+)
+MEAN_PREDICTIONS = (
+    PredictKind.mean_samples,
+    PredictKind.mean,
+    PredictKind.mean_cov,
+    PredictKind.mean_var,
+    PredictKind.mean_sdev,
+    PredictKind.mean_interval,
+)
+COV_PREDICTIONS = (
+    PredictKind.latent_cov,
+    PredictKind.mean_cov,
+    PredictKind.cond_cov_samples,
+    PredictKind.cond_cov,
+    PredictKind.outcome_cov,
+)
+INTERVAL_PREDICTIONS = (
+    PredictKind.latent_interval,
+    PredictKind.mean_interval,
+    PredictKind.outcome_interval,
+)
+
+# shapes of the outputs of `Bart.predict`, and of the multivariate layout with
+# k = 1 used internally for univariate outcomes
+MultivariatePrediction = (
+    Float32[Array, 'k m']
+    | Float32[Array, 'k k m']
+    | Float32[Array, 'ndpost k m']
+    | Float32[Array, 'ndpost k k m']
+    | Float32[Array, '2 k m']
+)
+Prediction = (
+    Float32[Array, ' m']
+    | Float32[Array, 'ndpost m']
+    | Float32[Array, '2 m']
+    | MultivariatePrediction
+)
 
 
 class ScoreKind(Enum):
@@ -853,17 +1087,13 @@ class Bart(Module):
         *,
         kind: PredictKind | str = 'mean',
         key: Key[Array, ''] | None = None,
+        level: FloatLike | None = None,
         error_scale: Float[ArrayLike, ' m']
         | Float[ArrayLike, 'k m']
         | Series
         | DataFrame
         | None = None,
-    ) -> (
-        Float32[Array, ' m']
-        | Float32[Array, 'k m']
-        | Float32[Array, 'ndpost m']
-        | Float32[Array, 'ndpost k m']
-    ):
+    ) -> Prediction:
         """
         Compute predictions at `x_test`.
 
@@ -877,14 +1107,18 @@ class Bart(Module):
             The kind of output. See `PredictKind` for details.
         key
             Jax random key, required when ``kind='outcome_samples'``.
+        level
+            The probability of the intervals with the ``*_interval`` kinds.
+            Required with them, and must be `None` with the other kinds.
         error_scale
-            Per-observation error scale. Used with ``kind='outcome_samples'``,
-            and also with ``kind='mean'`` or ``'mean_samples'`` for binary
-            outcomes (since the success probability is ``Phi(latent /
-            error_scale)``). Required when the model was fit with `error_scale`
-            and ``x_test`` is new data. Shape matches the shape used at
-            fitting: ``(m,)`` for scalar scales, ``(k, m)`` for multivariate
-            per-component scales.
+            Per-observation error scale. Used with the ``cond_*`` and
+            ``outcome_*`` kinds, and with the ``mean*`` kinds if some outcome
+            component is binary (since the success probability is
+            ``Phi(latent / error_scale)``). Required when used, if the model
+            was fit with `error_scale` and ``x_test`` is new data, otherwise
+            must be `None`. Shape matches the shape used at fitting: ``(m,)``
+            for scalar scales, ``(k, m)`` for multivariate per-component
+            scales.
 
         Returns
         -------
@@ -894,12 +1128,11 @@ class Bart(Module):
         ------
         ValueError
             If `x_test` contains NaN or has a different format than `x_train`,
-            or if `error_scale` is specified when it should be `None`, or if
-            `error_scale` is not specified when it is required, or if
-            `error_scale` does not match the datapoints of `x_test`, or if the
-            model splits datapoints across devices (`num_data_devices`) and the
-            number of test points is not a multiple of the number of data
-            devices.
+            or if `level` or `error_scale` are specified when they should be
+            `None` or vice versa, or if `error_scale` does not match the
+            datapoints of `x_test`, or if the model splits datapoints across
+            devices (`num_data_devices`) and the number of test points is not a
+            multiple of the number of data devices.
 
         Notes
         -----
@@ -911,49 +1144,59 @@ class Bart(Module):
         if kind is PredictKind.outcome_samples and key is None:
             msg = '`key` not specified'
             raise ValueError(msg)
+        setting = f'kind={kind.value!r}'
+        check_level(level, used=kind in INTERVAL_PREDICTIONS, setting=setting)
         error_scale = self._process_error_scale_test(
-            x_test, error_scale, basis=kind, setting=f'kind={kind.value!r}'
+            x_test, error_scale, basis=kind, setting=setting
         )
         x_test_is_train = isinstance(x_test, str) and x_test == 'train'
+        has_binary = self._mcmc_state.z is not None
+        nan_filled = kind is PredictKind.outcome_interval and has_binary
 
         # use the predictions precomputed during the MCMC, if available
         if x_test_is_train and isinstance(self._main_trace, MainTraceWithTrainPred):
-            return predict_train(
-                key,
-                self._main_trace,
-                error_scale=error_scale,
-                binary_indices=self._mcmc_state.binary_indices,
-                has_binary=self._mcmc_state.z is not None,
-                kind=kind,
-            )
+            with allow_nans(nan_filled):
+                return predict_train(
+                    key,
+                    self._main_trace,
+                    error_scale=error_scale,
+                    binary_indices=self._mcmc_state.binary_indices,
+                    has_binary=has_binary,
+                    kind=kind,
+                    level=level,
+                )
 
-        x_test, x_test_has_nan = self._process_x_test(x_test, error_scale)
+        # new test set, or no precomputed train set predictions
+        else:
+            x_test, x_test_has_nan = self._process_x_test(x_test, error_scale)
 
-        # place new test data on the devices of the model; the training data
-        # is already in place
-        if not x_test_is_train:
-            x_test, error_scale = self._device_put_test(x_test, error_scale)
+            # place new test data on the devices of the model; the training data
+            # is already in place
+            if not x_test_is_train:
+                x_test, error_scale = self._device_put_test(x_test, error_scale)
 
-        # invoke jitted implementation
-        out = predict(
-            key,
-            self._main_trace,
-            x_test,
-            error_scale=error_scale,
-            binary_indices=self._mcmc_state.binary_indices,
-            has_binary=self._mcmc_state.z is not None,
-            kind=kind,
-            # the test points are sharded over the mesh 'data' axis (when
-            # there is one): the training data at `init`, new test data by
-            # `_device_put_test`. `evaluate_trace` can't detect this on its
-            # own at trace time, so declare it.
-            test_points='shard_and_autobatch',
-        )
+            # invoke jitted implementation
+            with allow_nans(nan_filled):
+                out = predict(
+                    key,
+                    self._main_trace,
+                    x_test,
+                    error_scale=error_scale,
+                    binary_indices=self._mcmc_state.binary_indices,
+                    has_binary=has_binary,
+                    kind=kind,
+                    level=level,
+                    # the test points are sharded over the mesh 'data' axis (when
+                    # there is one): the training data at `init`, new test data by
+                    # `_device_put_test`. `evaluate_trace` can't detect this on its
+                    # own at trace time, so declare it.
+                    test_points='shard_and_autobatch',
+                )
 
-        # wait for the NaN check only now, to overlap it with dispatching
-        raise_if_nan(x_test_has_nan)
+            # wait for the NaN check only now, to overlap it with dispatching
+            raise_if_nan(x_test_has_nan)
 
-        return out
+            return out
 
     @forbid_x64
     def score(
@@ -1056,13 +1299,11 @@ class Bart(Module):
         if error_scale is not None and not x_test_is_train:
             error_scale = self._device_put_test_array(error_scale)
 
-        # some kinds fill with NaN the components they do not apply to. jax
-        # checks the outputs of the jitted call, so this can't be pushed inside.
         nan_filled = kind is ScoreKind.brier or (
             target is ScoreTarget.outcome
             and kind in (ScoreKind.pit, ScoreKind.coverage)
         )
-        with debug_nans(False) if nan_filled else nullcontext():
+        with allow_nans(nan_filled):
             return score(
                 latent,
                 self._main_trace.error_cov_inv,
@@ -1110,13 +1351,8 @@ class Bart(Module):
             )
             raise ValueError(msg)
 
-        coverage = kind is ScoreKind.coverage
-        if coverage and level is None:
-            msg = "kind='coverage' requires `level`"
-            raise ValueError(msg)
-        if not coverage and level is not None:
-            msg = f'`level` must be `None` because kind={kind.value!r} does not use it'
-            raise ValueError(msg)
+        used = kind is ScoreKind.coverage
+        check_level(level, used=used, setting=f'kind={kind.value!r}')
 
     def _drop_device_info(self) -> 'Bart':
         """Return a copy of the model without device placement metadata.
@@ -1435,11 +1671,11 @@ class Bart(Module):
         x_test_is_train = isinstance(x_test, str) and x_test == 'train'
         train_error_scale = self._mcmc_state.error_scale
         has_train_error_scale = train_error_scale is not None
-        # the error scales enter the outcome samples of any outcome type, and
-        # also the mean of binary outcomes, since P(y=1) = Phi(latent / scale)
-        uses_error_scale = basis is PredictKind.outcome_samples or (
-            self._mcmc_state.z is not None
-            and basis in (PredictKind.mean, PredictKind.mean_samples)
+        # the error scales enter the distribution of the outcome given the
+        # parameters, and so the mean of binary outcomes, since P(y=1) =
+        # Phi(latent / scale), but not the latent
+        uses_error_scale = basis not in LATENT_PREDICTIONS and (
+            self._mcmc_state.z is not None or basis not in MEAN_PREDICTIONS
         )
 
         if not has_train_error_scale or not uses_error_scale:
@@ -2586,6 +2822,23 @@ def process_varprob(
     return jnp.log(varprob)
 
 
+def check_level(level: FloatLike | None, *, used: bool, setting: str) -> None:
+    """Raise if `level` is missing when `used`, or specified when not."""
+    msg = None
+    if used and level is None:
+        msg = f'{setting} requires `level`'
+    elif not used and level is not None:
+        msg = f'`level` must be `None` because {setting} does not use it'
+    if msg is not None:
+        raise ValueError(msg)
+
+
+def allow_nans(nan_filled: bool) -> AbstractContextManager:
+    """Disable `jax_debug_nans` if the output is filled with NaN on purpose."""
+    # jax checks the outputs of the jitted calls, so this must wrap them
+    return debug_nans(False) if nan_filled else nullcontext()
+
+
 def predict_latent(
     x: UInt[Array, 'p m'],
     trace: MainTrace,
@@ -2604,14 +2857,10 @@ def predict(
     error_scale: Float[Array, ' m'] | Float[Array, 'k m'] | None,
     binary_indices: Int32[Array, ' kb'] | None,
     has_binary: bool,
-    kind: PredictKind | str,
+    kind: PredictKind,
+    level: FloatLike | None,
     test_points: Literal['none', 'autobatch', 'shard_and_autobatch'],
-) -> (
-    Float32[Array, ' m']
-    | Float32[Array, 'k m']
-    | Float32[Array, 'ndpost m']
-    | Float32[Array, 'ndpost k m']
-):
+) -> Prediction:
     """Implement `Bart.predict` by evaluating the trees on `x_test`."""
     # get latent i.e. bare sum-of-trees predictions
     latent = predict_latent(x_test, trace, test_points)
@@ -2623,6 +2872,7 @@ def predict(
         binary_indices=binary_indices,
         has_binary=has_binary,
         kind=kind,
+        level=level,
     )
 
 
@@ -2634,13 +2884,9 @@ def predict_train(
     error_scale: Float[Array, ' n'] | Float[Array, 'k n'] | None,
     binary_indices: Int32[Array, ' kb'] | None,
     has_binary: bool,
-    kind: PredictKind | str,
-) -> (
-    Float32[Array, ' n']
-    | Float32[Array, 'k n']
-    | Float32[Array, 'ndpost n']
-    | Float32[Array, 'ndpost k n']
-):
+    kind: PredictKind,
+    level: FloatLike | None,
+) -> Prediction:
     """Implement `Bart.predict('train')` from the precomputed predictions."""
     latent = _flatten_chain_sample(trace.train_pred, has_chains=trace.has_chains)
     return _predict_from_latent(
@@ -2651,6 +2897,7 @@ def predict_train(
         binary_indices=binary_indices,
         has_binary=has_binary,
         kind=kind,
+        level=level,
     )
 
 
@@ -2662,21 +2909,13 @@ def _predict_from_latent(
     error_scale: Float[Array, ' m'] | Float[Array, 'k m'] | None,
     binary_indices: Int32[Array, ' kb'] | None,
     has_binary: bool,
-    kind: PredictKind | str,
-) -> (
-    Float32[Array, ' m']
-    | Float32[Array, 'k m']
-    | Float32[Array, 'ndpost m']
-    | Float32[Array, 'ndpost k m']
-):
+    kind: PredictKind,
+    level: FloatLike | None,
+) -> Prediction:
     """Turn the sum-of-trees `latent` samples into the requested prediction kind."""
-    if kind is PredictKind.latent_samples:
-        return latent
-
-    # sample posterior (uses latent directly, no probit squash needed)
     if kind is PredictKind.outcome_samples:
         assert key is not None
-        return sample_outcome(
+        out = sample_outcome(
             key,
             trace,
             latent,
@@ -2684,27 +2923,224 @@ def _predict_from_latent(
             binary_indices=binary_indices,
             has_binary=has_binary,
         )
-
-    # squash predictions to (0, 1) if probit; with heteroskedastic error scales
-    # P(y=1) = Phi(latent / error_scale)
-    if has_binary:  # self._mcmc_state.z is not None
-        # error_scale is (m,) or (k, m), so it broadcasts against latent
-        arg = latent if error_scale is None else latent / error_scale
-        if binary_indices is not None:
-            # mixed: squash only the binary rows, leaving continuous rows as-is
-            indexing = jnp.s_[..., binary_indices, :]
-            mean_samples = latent.at[indexing].set(
-                ndtr(arg[indexing]), unique_indices=True
-            )
-        else:
-            mean_samples = ndtr(arg)
     else:
-        mean_samples = latent
+        out = summarize_latent(
+            latent,
+            trace.error_cov_inv,
+            error_scale=error_scale,
+            binary_indices=binary_indices,
+            has_binary=has_binary,
+            kind=kind,
+            level=level,
+        )
+    return out
 
-    # take mean or return samples
-    if kind is PredictKind.mean:
-        return mean_samples.mean(axis=0)
-    return mean_samples
+
+def summarize_latent(
+    latent: Float32[Array, 'ndpost m'] | Float32[Array, 'ndpost k m'],
+    error_cov_inv: Float32[Array, '*chains_and_samples']
+    | Float32[Array, '*chains_and_samples k k'],
+    *,
+    error_scale: Float[Array, ' m'] | Float[Array, 'k m'] | None,
+    binary_indices: Int32[Array, ' kb'] | None,
+    has_binary: bool,
+    kind: PredictKind,
+    level: FloatLike | None,
+) -> Prediction:
+    """Compute the prediction kinds that are deterministic given `latent`."""
+    # bring the univariate case to the multivariate layout with k = 1
+    univariate = latent.ndim == 2
+    if univariate:
+        latent = latent[:, None, :]
+    ndpost, k, m = latent.shape
+    w = jnp.broadcast_to(1.0 if error_scale is None else error_scale, (k, m))
+    binary = binary_mask(k, binary_indices, has_binary)
+
+    # covariance of the latent error, before scaling it by `w`, with unit
+    # variance for binary components
+    cov = inv_via_chol_with_gersh(error_cov_inv.reshape(ndpost, k, k))
+
+    sdev = latent_sdev(cov, w)
+    mean_samples = conditional_mean(latent, sdev, binary)
+
+    if kind in LATENT_PREDICTIONS:
+        out = summarize_samples(kind, latent, level)
+    elif kind in MEAN_PREDICTIONS:
+        out = summarize_samples(kind, mean_samples, level)
+    else:
+        out = summarize_outcome(
+            kind,
+            latent=latent,
+            mean_samples=mean_samples,
+            cov=cov,
+            sdev=sdev,
+            w=w,
+            binary=binary,
+            level=level,
+        )
+
+    # remove the k = 1 axes if the outcome is univariate, they are always
+    # just before the axis of the test points
+    if univariate:
+        out = out.squeeze((-3, -2) if kind in COV_PREDICTIONS else -2)
+
+    return out
+
+
+def summarize_samples(
+    kind: PredictKind, samples: Float32[Array, 'ndpost k m'], level: FloatLike | None
+) -> MultivariatePrediction:
+    """Compute a ``latent_*`` or ``mean*`` kind from the samples of its quantity."""
+    match kind:
+        case PredictKind.latent_samples | PredictKind.mean_samples:
+            out = samples
+        case PredictKind.latent_mean | PredictKind.mean:
+            out = samples.mean(0)
+        case PredictKind.latent_cov | PredictKind.mean_cov:
+            out = sample_cov(samples)
+        case PredictKind.latent_var | PredictKind.mean_var:
+            out = samples.var(0)
+        case PredictKind.latent_sdev | PredictKind.mean_sdev:
+            out = samples.std(0)
+        case PredictKind.latent_interval | PredictKind.mean_interval:
+            tail = tail_probability(level)
+            out = samples_quantile(samples, jnp.stack([tail, 1 - tail]))
+    return out
+
+
+def summarize_outcome(  # noqa: C901, the match over the kinds
+    kind: PredictKind,
+    *,
+    latent: Float32[Array, 'ndpost k m'],
+    mean_samples: Float32[Array, 'ndpost k m'],
+    cov: Float32[Array, 'ndpost k k'],
+    sdev: Float32[Array, 'ndpost k m'],
+    w: Float32[Array, 'k m'],
+    binary: Bool[Array, ' k'],
+    level: FloatLike | None,
+) -> MultivariatePrediction:
+    """Compute a ``cond_*`` or ``outcome_*`` kind, other than ``outcome_samples``.
+
+    `cov` is the covariance of the latent error before scaling it by `w`, and
+    `sdev` its marginal sdev after.
+    """
+    # variance of the outcome given the parameters
+    var = jnp.where(
+        binary[:, None], mean_samples * (1 - mean_samples), jnp.square(sdev)
+    )
+
+    match kind:
+        case PredictKind.cond_cov_samples:
+            out = conditional_cov(cov, w, var, binary)
+        case PredictKind.cond_var_samples:
+            out = var
+        case PredictKind.cond_sdev_samples:
+            out = jnp.sqrt(var)
+        case PredictKind.cond_cov:
+            # the conditional covariance is linear in `cov` and `var`
+            out = conditional_cov(cov.mean(0), w, var.mean(0), binary)
+        case PredictKind.cond_var:
+            out = var.mean(0)
+        case PredictKind.cond_sdev:
+            out = jnp.sqrt(var.mean(0))
+        case PredictKind.outcome_cov:
+            cond = conditional_cov(cov.mean(0), w, var.mean(0), binary)
+            out = cond + sample_cov(mean_samples)
+        case PredictKind.outcome_var:
+            out = var.mean(0) + mean_samples.var(0)
+        case PredictKind.outcome_sdev:
+            out = jnp.sqrt(var.mean(0) + mean_samples.var(0))
+        case PredictKind.outcome_interval:
+            interval = mixture_interval(latent, sdev, level)
+            out = jnp.where(binary[:, None], jnp.nan, interval)
+    return out
+
+
+def binary_mask(
+    k: int, binary_indices: Int32[Array, ' kb'] | None, has_binary: bool
+) -> Bool[Array, ' k']:
+    """Return a mask of the binary outcome components."""
+    if not has_binary:
+        return jnp.zeros(k, bool)
+    elif binary_indices is None:
+        return jnp.ones(k, bool)
+    else:
+        return jnp.zeros(k, bool).at[binary_indices].set(True, unique_indices=True)
+
+
+def latent_sdev(
+    cov: Float32[Array, 'ndpost k k'], w: Float32[Array, 'k m']
+) -> Float32[Array, 'ndpost k m']:
+    """Marginal sdev of the latent error, given its covariance before scaling by `w`."""
+    var = jnp.diagonal(cov, axis1=-2, axis2=-1)
+    return jnp.sqrt(var)[:, :, None] * w
+
+
+def conditional_mean(
+    latent: Float32[Array, 'ndpost k m'],
+    sdev: Float32[Array, 'ndpost k m'],
+    binary: Bool[Array, ' k'],
+) -> Float32[Array, 'ndpost k m']:
+    """Mean of the outcome given the parameters, P(y=1) on binary components."""
+    return jnp.where(binary[:, None], ndtr(latent / sdev), latent)
+
+
+def conditional_cov(
+    cov: Float32[Array, '*batch k k'],
+    w: Float32[Array, 'k m'],
+    var: Float32[Array, '*batch k m'],
+    binary: Bool[Array, ' k'],
+) -> Float32[Array, '*batch k k m']:
+    """Covariance of the outcome given the parameters.
+
+    `cov` is the covariance of the latent error before scaling it by `w`, and
+    `var` the variance of the outcome.
+    """
+    *_, k, _ = cov.shape
+    out = cov[..., :, :, None] * w[:, None, :] * w[None, :, :]
+    # binary components are independent of the others, with variance `var`
+    continuous = ~binary
+    out = jnp.where(continuous[:, None, None] & continuous[None, :, None], out, 0.0)
+    diagonal = jnp.eye(k, dtype=bool)[:, :, None]
+    return jnp.where(diagonal, var[..., :, None, :], out)
+
+
+def sample_cov(samples: Float32[Array, 'ndpost k m']) -> Float32[Array, 'k k m']:
+    """Covariance across the components of the empirical distribution of `samples`."""
+    num_samples, _, _ = samples.shape
+    dev = samples - samples.mean(0)
+    return jnp.einsum('sim,sjm->ijm', dev, dev) / num_samples
+
+
+def mixture_interval(
+    loc: Float32[Array, 'ndpost k m'],
+    scale: Float32[Array, 'ndpost k m'],
+    level: FloatLike | None,
+) -> Float32[Array, '2 k m']:
+    """Equal-tailed interval of an equal-weight mixture of normal distributions."""
+    tail = tail_probability(level)
+    prob = jnp.stack([tail, 1 - tail])[:, None, None]
+
+    # the quantile of the mixture is between the extreme quantiles of the
+    # components, and bisection keeps it inside the bracket
+    quantiles = loc + scale * ndtri(prob)[:, None, :, :]
+    bracket = quantiles.min(1), quantiles.max(1)
+
+    def bisect(
+        _: Int32[Array, ''],
+        bracket: tuple[Float32[Array, '2 k m'], Float32[Array, '2 k m']],
+    ) -> tuple[Float32[Array, '2 k m'], Float32[Array, '2 k m']]:
+        lo, hi = bracket
+        mid = (lo + hi) / 2
+        cdf = ndtr((mid[:, None, :, :] - loc) / scale).mean(1)
+        below = cdf < prob
+        return jnp.where(below, mid, lo), jnp.where(below, hi, mid)
+
+    # halve the bracket until it's narrower than the float resolution of its
+    # initial width
+    num_steps = jnp.finfo(loc.dtype).nmant + 2
+    lo, hi = lax.fori_loop(0, num_steps, bisect, bracket)
+    return (lo + hi) / 2
 
 
 def _flatten_chain_sample(
@@ -2817,22 +3253,14 @@ def score(
     ndpost, k, _ = latent.shape
     prec = error_cov_inv.reshape(ndpost, k, k)
     w = jnp.broadcast_to(1.0 if error_scale is None else error_scale, truth.shape)
-
-    # define a mask that indicates which outcomes are binary
-    if not has_binary:
-        binary = jnp.zeros(k, bool)
-    elif binary_indices is None:
-        binary = jnp.ones(k, bool)
-    else:
-        binary = jnp.zeros(k, bool).at[binary_indices].set(True, unique_indices=True)
+    binary = binary_mask(k, binary_indices, has_binary)
 
     # binary outcomes are booleans like `y_train`, the other truths are used as is
     if target is ScoreTarget.outcome:
         truth = jnp.where(binary[:, None], truth != 0, truth)
 
     # marginal sdev of the latent error, with unit variance for binary components
-    var_unscaled = jnp.diagonal(inv_via_chol_with_gersh(prec), axis1=-2, axis2=-1)
-    sdev = jnp.sqrt(var_unscaled)[:, :, None] * w
+    sdev = latent_sdev(inv_via_chol_with_gersh(prec), w)
 
     if kind in DENSITY_KINDS:
         out = density_score(
@@ -2843,7 +3271,7 @@ def score(
             kind,
             target,
             latent=latent,
-            mean_samples=jnp.where(binary[:, None], ndtr(latent / sdev), latent),
+            mean_samples=conditional_mean(latent, sdev, binary),
             sdev=sdev,
             truth=truth,
             binary=binary,
@@ -2982,7 +3410,7 @@ def component_score(  # noqa: C901, the match over the kinds
 
 def tail_probability(level: FloatLike | None) -> FloatLike:
     """Probability outside an equal-tailed interval on each side."""
-    assert level is not None  # checked by `Bart.score`
+    assert level is not None  # checked by `Bart.score` and `Bart.predict`
     return (1 - level) / 2
 
 

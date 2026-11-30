@@ -103,17 +103,17 @@ help:
 	@echo "- lint: run prek hooks on all files"
 	@echo
 	@echo "Release workflow:"
-	@echo "- describe release in docs/changelog.md (its topmost header sets the version, follow effver https://jacobtomlinson.dev/effver)"
-	@echo "- $$ make update-non-python-deps"
-	@echo "- $$ make release, will not release but runs all tests, iterate and debug"
-	@echo '- run `make tests-gpu` on a gpu'
-	@echo "- merge a PR with the changes and fixes"
-	@echo "- re-run benchmarks on cpu & gpu, fix performance regressions"
-	@echo '- open the README colab link, run `%pip install git+https://github.com/bartz-org/bartz@main` in a scratch cell, then run all, fix problems'
-	@echo '- save notebook locally and commit it, merge PR'
-	@echo "- on main: $$ make release"
-	@echo "- merge fix PR and try again until make release passes"
-	@echo "- if the online docs are not up-to-date, merge another PR to trigger a new merge CI"
+	@echo "1. describe release in docs/changelog.md (its topmost header sets the version, follow effver https://jacobtomlinson.dev/effver)"
+	@echo "2. $$ make update-non-python-deps"
+	@echo "3. $$ make release, will not release but runs all tests, iterate and debug"
+	@echo '4. run `make tests-gpu` on a gpu'
+	@echo "5. merge a PR with the changes and fixes"
+	@echo "6. re-run benchmarks on cpu & gpu, fix performance regressions"
+	@echo '7. open the README colab link, run `%pip install git+https://github.com/bartz-org/bartz@main` in a scratch cell, then run all, fix problems'
+	@echo '8. save notebook locally and commit it, merge PR'
+	@echo "9. on main: $$ make release"
+	@echo "10. merge fix PR and try again until make release passes"
+	@echo "11. if the online docs are not up-to-date, merge another PR to trigger a new merge CI"
 
 
 ################# SETUP #################

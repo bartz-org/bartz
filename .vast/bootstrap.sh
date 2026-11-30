@@ -70,5 +70,7 @@ EOF
         echo "ERROR: interconnect smoke test timed out (collective hung) -- broken" \
              "inter-GPU link; rent offers with bw_nvlink>0." >&2
     fi
-    [ "$rc" -ne 0 ] && exit "$rc"
+    if [ "$rc" -ne 0 ]; then
+        exit "$rc"
+    fi
 fi

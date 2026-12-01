@@ -148,6 +148,7 @@ Interface hierarchy:
     - to seed non-jax stuff, do `from tests.util import int_seed; int_seed(keys.pop())`
     - inline `keys.pop()` instead of assigning it to a local---less chance of re-using the key by mistake
     - use `keys.pop(num)` instead of `random.split(keys.pop(), num)`, shortcut
+    - don't pass `keys` to helper functions, pass a single key and split again in the function
 - Custom pytest options: `--platform` (cpu/gpu/auto), `--num-cpu-devices` (sets up jax virtual cpu devices)
 - To compare vectors/matrices/tensors, use `tests.util.assert_close_matrices` instead of numpy's `assert_allclose`
     - use `rtol` in test comparisons, add `atol` only if necessary (comparison of values that are near zero on some relevant scale)
@@ -160,6 +161,14 @@ Interface hierarchy:
     - test suite running time is dominated by _jax compilation_, not _running calculations_
     - jax caches compilation based on static args and _array sizes_, thus to make a test fast, re-use helpers and magical size constants
         - most important example: in `test_interface.py`, it's almost free to define a new test that uses the `bkw` fixture and invokes `Bart(**bkw.kw)`, even if this runs Bart a bunch of times for the parametrized variants. Instead, altering static params/sizes or rolling custom arguments will trigger a recompilation.
+- problems on gpu
+    - nondeterminism: reductions are nondeterministic, so the results change a bit, and comparisons that are exact on cpu typically can't be on gpu
+        - note: enabling deterministic ops is not a solution, because:
+            - it's not reliable enough by experience
+            - it's not the condition library code actually runs in, so it's not a robust testing solution
+            - it's too slow
+    - lower accuracy: many ops are less accurate than cpu by default
+        - this is fine and we have helper functions in `util` to lower test tolerances on gpu when necessary
 
 ## Benchmarks
 

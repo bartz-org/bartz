@@ -56,7 +56,7 @@ from jax.scipy.linalg import solve_triangular as library_solve_triangular  # noq
 from jax.sharding import AxisType, Mesh, PartitionSpec
 from jax.typing import DTypeLike
 from jaxtyping import Array, Bool, Float, Float32, Int32, Key, Shaped
-from pytest_subtests import SubTests
+from pytest import Subtests  # noqa: PT013
 from scipy.special import ndtr as scipy_ndtr
 from scipy.stats import anderson_ksamp, ks_1samp, truncnorm
 from scipy.stats import invgamma as scipy_invgamma
@@ -254,7 +254,7 @@ class TestAutoBatch:
         assert nbatches == 1
         assert jnp.all(y == x)
 
-    def test_reduction_basic(self, keys: split, subtests: SubTests) -> None:
+    def test_reduction_basic(self, keys: split, subtests: Subtests) -> None:
         """Check that reduction produces the expected result."""
         # use an internal loop instead of pytest.mark.parametrize because there
         # are too many combinations of parameters
@@ -523,10 +523,8 @@ class TestJaxPatches:
 
     def test_invgamma_missing(self) -> None:
         """Check that jax does not implement the inverse gamma distribution."""
-        with pytest.raises(ImportError, match=r'gammainccinv'):
-            from jax.scipy.special import gammainccinv  # noqa: PLC0415, F401  # ty: ignore[unresolved-import]
         with pytest.raises(ImportError, match=r'invgamma'):
-            from jax.scipy.stats import invgamma  # noqa: PLC0415, F401  # ty: ignore[unresolved-import]
+            from jax.scipy.stats import invgamma  # noqa: PLC0415, F401  # ty: ignore[missing-module-member]
 
     def test_invgamma_correct(self, keys: split) -> None:
         """Compare my implementation of invgamma against scipy's."""
@@ -582,7 +580,7 @@ class TestTruncatedNormalOneSided:
 
         loop_keys = keys.pop(n_loops)
 
-        platform = loop_keys.device.platform  # ty: ignore[unresolved-attribute]
+        platform = loop_keys.device.platform  # ty: ignore[missing-union-attribute]
         clip = platform == 'gpu'
 
         @jit
@@ -662,7 +660,7 @@ class TestLoggamma:
         'alpha', [1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5]
     )
     def test_distribution(
-        self, keys: split, alpha: float, dtype: DTypeLike, subtests: SubTests
+        self, keys: split, alpha: float, dtype: DTypeLike, subtests: Subtests
     ) -> None:
         """Check the samples follow log-Gamma(alpha, 1) against a cdf and a sample."""
         nsamples = 100_000  # tested up to 100M
@@ -692,7 +690,7 @@ class TestLoggamma:
     @pytest.mark.parametrize('dtype', [jnp.float16, jnp.bfloat16])
     @pytest.mark.parametrize('alpha', [1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1])
     def test_distribution_low_precision(
-        self, keys: split, dtype: DTypeLike, alpha: float, subtests: SubTests
+        self, keys: split, dtype: DTypeLike, alpha: float, subtests: Subtests
     ) -> None:
         """Like `test_distribution` but for the low-precision float16/bfloat16.
 
@@ -778,7 +776,7 @@ class TestPoisson:
     # coarser float lattice, so it is the largest lambda_ with an exact pmf
     @pytest.mark.parametrize('lambda_', [0.05, 0.5, 5.0, 7.0, 20.0, 1e3, 1e5, 2.0**24])
     def test_distribution(
-        self, keys: split, lambda_: float, x64: bool, subtests: SubTests
+        self, keys: split, lambda_: float, x64: bool, subtests: Subtests
     ) -> None:
         """Check the samples follow Poisson(lambda_) against the cdf and a sample."""
         nsamples = self.nsamples
@@ -874,7 +872,7 @@ class TestPoisson:
             poisson(keys.pop(), jnp.ones(5), shape)
 
     @pytest.mark.parametrize('lambda_', [0.1, 0.5, 2.0, 5.0, 20.0, 1e3, 2.0**24])
-    def test_derivative(self, keys: split, lambda_: float, subtests: SubTests) -> None:
+    def test_derivative(self, keys: split, lambda_: float, subtests: Subtests) -> None:
         """Averaged sample derivatives estimate derivatives of moments.
 
         Single-sample derivatives of a discrete variable are meaningless; the

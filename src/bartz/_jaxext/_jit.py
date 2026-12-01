@@ -150,12 +150,7 @@ def jit(fun: Any = None, /, **kwargs: Any) -> Any:
     -------
     The jitted function, or a decorator if `fun` is `None`.
     """
-    # WORKAROUND(jax<0.8.1): jax gained native `@jit(...)` two-stage decorator
-    # support in 0.8.1. Once the floor reaches 0.8.1 the runtime fallback could
-    # defer to jax's native form, but keep the shim regardless, because jax's
-    # own overloads still return `JitWrapped` and erase the signature; the
-    # ParamSpec typing here is the whole point.
     if fun is None:
-        return lambda f: _jax_jit(f, **kwargs)
+        return _jax_jit(**kwargs)
     else:
         return _jax_jit(fun, **kwargs)

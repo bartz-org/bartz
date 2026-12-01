@@ -74,8 +74,7 @@ from jax.tree_util import KeyPath, keystr
 from jax.typing import ArrayLike, DTypeLike
 from jaxtyping import Array, Bool, Float, Float32, Int32, Key, PyTree, Real, Shaped
 from numpy.testing import assert_array_less
-from pytest import CaptureFixture, FixtureRequest  # noqa: PT013
-from pytest_subtests import SubTests
+from pytest import CaptureFixture, FixtureRequest, Subtests  # noqa: PT013
 from scipy import integrate, optimize, special
 
 from bartz import Bart as OriginalBart
@@ -808,7 +807,7 @@ class TestWithCachedBart:
         accum_resid, actual_resid = cachedbart.bart._compare_resid()
         assert_close_matrices(accum_resid, actual_resid, rtol=1e-4, reduce_rank=True)
 
-    def test_convergence(self, cachedbart: CachedBart, subtests: SubTests) -> None:
+    def test_convergence(self, cachedbart: CachedBart, subtests: Subtests) -> None:
         """Run multiple chains and check convergence with rhat."""
         bart = cachedbart.bart
         bkw = cachedbart.bkw
@@ -877,7 +876,7 @@ class TestWithCachedBart:
                     assert_array_less(rhat_varprob, 1.6)
 
     def test_sum_trees_prior_cov_inv(
-        self, cachedbart: CachedBart, subtests: SubTests
+        self, cachedbart: CachedBart, subtests: Subtests
     ) -> None:
         """Check the sampled sum of trees precision converges and fits its full conditional."""
         bart = cachedbart.bart
@@ -971,7 +970,7 @@ class TestWithCachedBart:
         assert_different(bart._burnin_trace, rtol=0.01)
 
 
-def test_sequential_guarantee(bkw: BartKW, subtests: SubTests) -> None:
+def test_sequential_guarantee(bkw: BartKW, subtests: Subtests) -> None:
     """Check that the way iterations are saved does not influence the result."""
     kw = bkw.kw
     kw['n_skip'] = 1
@@ -1026,7 +1025,7 @@ def test_sequential_guarantee(bkw: BartKW, subtests: SubTests) -> None:
         )
 
 
-def test_tree_structure_changes(bkw: BartKW, subtests: SubTests) -> None:
+def test_tree_structure_changes(bkw: BartKW, subtests: Subtests) -> None:
     """Check how the tree structures change between consecutive MCMC iterations."""
     kw = bkw.kw
     kw['n_skip'] = 1  # so each saved sample is one MCMC step past the previous
@@ -1121,7 +1120,7 @@ def test_multivariate_leaf_prior_covariance(bkw: BartKW) -> None:
     assert_close_matrices(empirical_cov, leaf_prior_cov, rtol=0.15)
 
 
-def test_leaf_prior_strong_limit(bkw: BartKW, subtests: SubTests) -> None:
+def test_leaf_prior_strong_limit(bkw: BartKW, subtests: Subtests) -> None:
     """A leaf precision prior with huge `sigma_mu_df` behaves like a fixed one."""
     kw = bkw.kw
     bart_fixed = Bart(**dict(kw, sigma_mu_df=None))
@@ -1389,7 +1388,7 @@ def test_missing_ignored(bkw: BartKW, keys: split) -> None:
     )
 
 
-def test_binary_rejects_sigma_settings(bkw: BartKW, subtests: SubTests) -> None:
+def test_binary_rejects_sigma_settings(bkw: BartKW, subtests: Subtests) -> None:
     """Binary regression rejects `sigma_scale`/`sigma_init`.
 
     The rejection fires only when every outcome is binary (the outcome type then
@@ -1447,7 +1446,7 @@ def test_sigma_wrong_special_value(bkw: BartKW, param: str) -> None:
 
 
 def test_explicit_offset_and_sigma(
-    bkw: BartKW, keys: split, subtests: SubTests
+    bkw: BartKW, keys: split, subtests: Subtests
 ) -> None:
     """Explicit `offset`, `sigma_scale`, `sigma_init` set the prior and initial state.
 
@@ -1555,7 +1554,7 @@ def test_constant_y_train(bkw: BartKW, keys: split) -> None:
             assert_array_less(jnp.abs(continuous), 1e-6)
 
 
-def test_constant_predictor(bkw: BartKW, subtests: SubTests) -> None:
+def test_constant_predictor(bkw: BartKW, subtests: Subtests) -> None:
     """A constant predictor has no available cutpoints.
 
     With ``rm_const=False`` the splitless predictor triggers an error; with
@@ -2065,7 +2064,7 @@ def test_output_ranges(bkw: BartKW, keys: split) -> None:
         assert jnp.all(eigvals > 0)
 
 
-def test_predict_means(bkw: BartKW, keys: split, subtests: SubTests) -> None:
+def test_predict_means(bkw: BartKW, keys: split, subtests: Subtests) -> None:
     """Check that the various outputs of `Bart.predict` are consistent."""
     bart = Bart(**bkw.kw)
 
@@ -2126,7 +2125,7 @@ def test_predict_means(bkw: BartKW, keys: split, subtests: SubTests) -> None:
 )
 def test_heteroskedastic_probit(
     keys: split,
-    subtests: SubTests,
+    subtests: Subtests,
     outcome_type: str | tuple[str, ...],
     k: int | None,
     het_shape: Literal['scalar', 'vector'],
@@ -2517,7 +2516,7 @@ class Reference:
         return truth, scores
 
 
-def test_samples_cdf_and_quantile(keys: split, subtests: SubTests) -> None:
+def test_samples_cdf_and_quantile(keys: split, subtests: Subtests) -> None:
     """The interpolated distribution of samples matches numpy's 'hazen' quantiles."""
     prob = jnp.linspace(0, 1, 201)
     variants = dict(
@@ -2575,7 +2574,7 @@ def inapplicable_score_kinds(bkw: BartKW) -> list[tuple[str, str]]:
 class TestScore:
     """Tests of `Bart.score`."""
 
-    def test_density(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_density(self, bkw: BartKW, subtests: Subtests) -> None:
         """Check the density kinds against a float64 reference."""
         bart = Bart(**bkw.kw)
         ref = Reference(bart, bkw)
@@ -2599,7 +2598,7 @@ class TestScore:
             with subtests.test('logloss is the log loss of the mean'):
                 ref.check('logloss', ref.mean_logloss(), 1e-5)
 
-    def test_outcome(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_outcome(self, bkw: BartKW, subtests: Subtests) -> None:
         """Check non-density kinds on the outcome against a float64 reference."""
         bart = Bart(**bkw.kw)
         ref = Reference(bart, bkw)
@@ -2624,7 +2623,7 @@ class TestScore:
 
     @pytest.mark.parametrize('target', ['mean', 'latent'])
     def test_samples(
-        self, bkw: BartKW, target: str, keys: split, subtests: SubTests
+        self, bkw: BartKW, target: str, keys: split, subtests: Subtests
     ) -> None:
         """Check the kinds on the mean or latent against a float64 reference."""
         bart = Bart(**bkw.kw)
@@ -2660,7 +2659,7 @@ class TestScore:
                 rtol=rtol,
             )
 
-    def test_errors(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_errors(self, bkw: BartKW, subtests: Subtests) -> None:
         """Check the errors on invalid arguments other than `error_scale`."""
         bart = Bart(**bkw.kw)
         x, y, w = bkw.x_test, bkw.y_test, bkw.w_test
@@ -2709,7 +2708,7 @@ class TestScore:
             with pytest.raises(ValueError, match=r'`truth` has shape'):
                 bart.score(x, wrong_k, kind='mlpd_joint', error_scale=w)
 
-    def test_error_scale_errors(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_error_scale_errors(self, bkw: BartKW, subtests: Subtests) -> None:
         """Check the errors on invalid `error_scale`."""
         bart = Bart(**bkw.kw)
         x, y, w = bkw.x_test, bkw.y_test, bkw.w_test
@@ -2765,7 +2764,7 @@ class TestScore:
 class TestPredict:
     """Tests of the kinds of `Bart.predict` that summarize the posterior."""
 
-    def test_moments(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_moments(self, bkw: BartKW, subtests: Subtests) -> None:
         """Check the means and covariances against a float64 reference."""
         bart = Bart(**bkw.kw)
         ref = Reference(bart, bkw)
@@ -2781,7 +2780,7 @@ class TestPredict:
                 desired = numpy.where(binary, p * (1 - p), moments['outcome_var'])
                 ref.check_predict('outcome_var', desired, 1e-5)
 
-    def test_sample_intervals(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_sample_intervals(self, bkw: BartKW, subtests: Subtests) -> None:
         """Check the intervals of the latent and the mean against numpy."""
         bart = Bart(**bkw.kw)
         ref = Reference(bart, bkw)
@@ -2804,7 +2803,7 @@ class TestPredict:
         desired = ref.outcome_interval()
         ref.check_predict('outcome_interval', desired, 1e-5, level=ref.level)
 
-    def test_coverage(self, bkw: BartKW, keys: split, subtests: SubTests) -> None:
+    def test_coverage(self, bkw: BartKW, keys: split, subtests: Subtests) -> None:
         """`Bart.score` coverage is the fraction of truths in the predicted intervals."""
         bart = Bart(**bkw.kw)
         ref = Reference(bart, bkw)
@@ -2859,7 +2858,7 @@ class TestPredict:
                 rtol,
             )
 
-    def test_errors(self, bkw: BartKW, keys: split, subtests: SubTests) -> None:
+    def test_errors(self, bkw: BartKW, keys: split, subtests: Subtests) -> None:
         """Check the errors on invalid `level` and `error_scale`."""
         bart = Bart(**bkw.kw)
         x, w = bkw.x_test, bkw.w_test
@@ -2905,7 +2904,7 @@ class TestPredict:
 
 @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
 # see `assert_identical_bart`
-def test_precompute_predict_train(bkw: BartKW, subtests: SubTests) -> None:
+def test_precompute_predict_train(bkw: BartKW, subtests: Subtests) -> None:
     """`precompute_predict_train` gives the same train predictions, up to rounding."""
     bart_off = Bart(**dict(bkw.kw, precompute_predict_train=False))
     bart_on = Bart(**dict(bkw.kw, precompute_predict_train=True))
@@ -2929,7 +2928,7 @@ def test_precompute_predict_train(bkw: BartKW, subtests: SubTests) -> None:
                 )
 
 
-def test_count_prec_tree_caches_valid(bkw: BartKW, subtests: SubTests) -> None:
+def test_count_prec_tree_caches_valid(bkw: BartKW, subtests: Subtests) -> None:
     """The cached `count_tree`/`prec_tree` stay consistent with `leaf_indices`.
 
     `step` updates the cached per-leaf counts and precision sums only at the
@@ -3794,7 +3793,7 @@ def test_data_format_mismatch(bkw: BartKW) -> None:
         bart.predict(numpy.array(bkw.x_test), error_scale=w)
 
 
-def test_outcome_shape_mismatch(bkw: BartKW, subtests: SubTests) -> None:
+def test_outcome_shape_mismatch(bkw: BartKW, subtests: Subtests) -> None:
     """`outcome_type` or 2D `error_scale` inconsistent with `y_train` raise."""
     if bkw.k is None:
         pytest.skip('UV variant')
@@ -4007,7 +4006,7 @@ class TestVarprobParam:
         vc /= vc.sum()
         assert vc[i] > vp[i] * 0.6
 
-    def test_zero(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_zero(self, bkw: BartKW, subtests: Subtests) -> None:
         """Zero `varprob` excludes a predictor, like having no cutpoints."""
         if bkw.sparse:
             pytest.skip('zero varprob is invalid with sparsity')
@@ -4038,7 +4037,7 @@ class TestVarprobParam:
                 reduce_rank=True,
             )
 
-    def test_validation(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_validation(self, bkw: BartKW, subtests: Subtests) -> None:
         """Invalid `varprob` raises, zero is invalid with sparsity."""
         p = bkw.p
         disabled = SparseConfig(enabled=False)
@@ -4063,7 +4062,7 @@ class TestVarprobParam:
             ):
                 Bart(**dict(bkw.kw, varprob=vp, sparse=sparse))
 
-    def test_rm_const_false(self, bkw: BartKW, subtests: SubTests) -> None:
+    def test_rm_const_false(self, bkw: BartKW, subtests: Subtests) -> None:
         """With ``rm_const=False``, only the predictors excluded by `varprob` may lack cutpoints."""
         if bkw.sparse:
             pytest.skip('zero varprob is invalid with sparsity')
@@ -4149,8 +4148,8 @@ def create_array_cycle() -> ReferenceType[Array]:
     """Create a reference cycle of two jax.Arrays."""
     n1 = jnp.ones((2, 2))
     n2 = jnp.zeros((2, 2))
-    n1.next = n2  # ty:ignore[unresolved-attribute]
-    n2.next = n1  # ty:ignore[unresolved-attribute]
+    n1.next = n2  # ty:ignore[missing-attribute]
+    n2.next = n1  # ty:ignore[missing-attribute]
     return ref(n1)
 
 
@@ -4191,7 +4190,7 @@ def test_no_array_gc(keys: split, bkw: BartKW) -> None:
         collect()
 
 
-def test_equiv_sharding(bkw: BartKW, subtests: SubTests) -> None:
+def test_equiv_sharding(bkw: BartKW, subtests: Subtests) -> None:
     """Check that the result is the same with/without sharding."""
     if get_device_count() < 2:  # this branch is covered in single cpu tests config
         pytest.skip('Need at least 2 devices for this test')
@@ -4409,7 +4408,7 @@ def test_auto_num_chain_devices(
     assert bool(caught) == warns
 
 
-def test_num_trees(bkw: BartKW, subtests: SubTests) -> None:
+def test_num_trees(bkw: BartKW, subtests: Subtests) -> None:
     """Test the number of trees."""
     kw = bkw.kw
     kw.update(n_burn=0, n_save=0)

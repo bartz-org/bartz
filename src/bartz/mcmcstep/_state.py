@@ -2008,10 +2008,10 @@ def concretize_lazy_array(
     x: Shaped[_LazyArray, '*shape'], sharding: NamedSharding | None
 ) -> Shaped[Array, '*shape']:
     """Create an array from an abstract spec on the appropriate devices."""
-    x = x()
+    array = x()
     if sharding is not None:
-        x = lax.with_sharding_constraint(x, sharding)
-    return x
+        array = lax.with_sharding_constraint(array, sharding)
+    return array
 
 
 def all_none_or_not_none(*args: object) -> bool:

@@ -503,7 +503,7 @@ class StepBase(AutoParamNames):
                     bart = replace(bart, config=replace(bart.config, sparse_on_at=0))
                 bart = step(keys.pop(), bart)
                 if kind == 'sparse' and not sparse_inside_step:
-                    bart = mcmcstep.step_sparse(keys.pop(), bart)  # ty:ignore[unresolved-attribute]
+                    bart = mcmcstep.step_sparse(keys.pop(), bart)  # ty:ignore[missing-attribute]
                 return bart
 
             self.jitted_func = jit(func, donate_argnums=(1,))
@@ -549,7 +549,7 @@ class StepSharded(StepGeneric):
 
     params = ((False, True),)  # ty:ignore[invalid-assignment]
 
-    def setup(self, sharded: bool) -> None:  # ty:ignore[invalid-method-override]
+    def setup(self, sharded: bool) -> None:  # ty:ignore[incompatible-method-override]
         """Set up with settings that make the effect of sharding salient."""
         sig = signature(init)
         if 'mesh' not in sig.parameters:
@@ -582,7 +582,7 @@ class StepUsedTrees(StepGeneric):
 
     params = ((None, num_trees, num_trees // 8, num_trees // 32),)  # ty:ignore[invalid-assignment]
 
-    def setup(self, used_trees: int | None) -> None:  # ty:ignore[invalid-method-override]
+    def setup(self, used_trees: int | None) -> None:  # ty:ignore[incompatible-method-override]
         """Set up with enough datapoints that `step` updates the trees in blocks."""
         kw: dict = dict(p=10, n=2**20, num_trees=self.num_trees)
         if used_trees is None:
@@ -711,7 +711,7 @@ class StepMemory(StepBase):
             kwargs.setdefault('one_bin_prec_reduction', True)
         return eval_shape(lambda: simple_init(**kwargs))
 
-    def setup(  # ty:ignore[invalid-method-override]
+    def setup(  # ty:ignore[incompatible-method-override]
         self, kind: Kind, chains: int | None, **kwargs: Any
     ) -> None:
         """Compile `step` and compare its memory analysis with the state."""
@@ -737,7 +737,7 @@ class StepMemory(StepBase):
         """Report the peak memory of `step` over the size of the state."""
         return self.peak_ratio
 
-    track_peak.unit = 'peak / state'  # ty: ignore[unresolved-attribute]
+    track_peak.unit = 'peak / state'  # ty: ignore[missing-attribute]
 
 
 Shards = int | None
@@ -757,11 +757,11 @@ class StepMemorySharded(StepMemory):
     unsharded case.
     """
 
-    params: tuple[  # ty:ignore[invalid-attribute-override]
+    params: tuple[  # ty:ignore[incompatible-attribute-override]
         tuple[Shards, ...], tuple[Shards, ...]
     ] = ((None, 1, 2), (None, 1, 2))
 
-    def setup(  # ty:ignore[invalid-method-override]
+    def setup(  # ty:ignore[incompatible-method-override]
         self, data_shards: Shards, chain_shards: Shards
     ) -> None:
         """Compile `step` on a sharded state and compare its memory with the state."""
@@ -879,7 +879,7 @@ class BartChains(BaseBart):
 
     params = ((1, 4, 16, 32), (False, True))
 
-    def setup(self, nchains: int, shard: bool) -> None:  # ty:ignore[invalid-method-override]
+    def setup(self, nchains: int, shard: bool) -> None:  # ty:ignore[incompatible-method-override]
         """Set up to use or not multiple cpus."""
         # check there is support for multichain
         if 'num_chains' not in signature(init).parameters:
@@ -911,7 +911,7 @@ class BartGeneric(BaseBart):
 
     params = ((1, 6), ('warm', 'cold'), (False, True))
 
-    def setup(self, nchains: int, cache: Cache, predict: bool) -> None:  # ty:ignore[invalid-method-override]
+    def setup(self, nchains: int, cache: Cache, predict: bool) -> None:  # ty:ignore[incompatible-method-override]
         """Set up to run `NITERS` iterations."""
         super().setup(NITERS, nchains, cache, predict)
 
@@ -1127,7 +1127,7 @@ class RunMcmcVsTraceLength(BaseRunMcmc):
     # asv config
     params = ((2**6, 2**12, 2**16),)
 
-    def setup(self, n_save: int) -> None:  # ty:ignore[invalid-method-override]
+    def setup(self, n_save: int) -> None:  # ty:ignore[incompatible-method-override]
         """Set up to kill after a certain number of iterations."""
         kill_niters = min(self.params[0])
         super().setup(kill_niters, kwargs=dict(n_save=n_save), n=0)
@@ -1139,7 +1139,7 @@ class RunMcmc(BaseRunMcmc):
     # asv config
     params = (('compile', 'run'), (0, NITERS))
 
-    def setup(self, mode: Mode, niters: int) -> None:  # ty:ignore[invalid-method-override]
+    def setup(self, mode: Mode, niters: int) -> None:  # ty:ignore[incompatible-method-override]
         """Prepare the arguments, compile the function, and run to warm-up."""
         cache: Cache = 'cold' if mode == 'compile' else 'warm'
         super().setup(

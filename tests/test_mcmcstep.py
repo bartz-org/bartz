@@ -70,8 +70,7 @@ from jaxtyping import (
     UInt32,
     jaxtyped,
 )
-from pytest import FixtureRequest  # noqa: PT013
-from pytest_subtests import SubTests
+from pytest import FixtureRequest, Subtests  # noqa: PT013
 from scipy import special, stats
 from scipy.stats import chi2, ks_1samp, ks_2samp
 
@@ -825,7 +824,7 @@ class TestReduction:
         )
 
     def test_matches_reference(
-        self, configs: tuple[ReductionConfig, ...], keys: split, subtests: SubTests
+        self, configs: tuple[ReductionConfig, ...], keys: split, subtests: Subtests
     ) -> None:
         """Every config matches the reference on a battery of invocations.
 
@@ -969,7 +968,7 @@ class TestReduction:
                     compare(run(config._reduce), expected[name])
 
     def test_count_only_matches_reference(
-        self, keys: split, subtests: SubTests
+        self, keys: split, subtests: Subtests
     ) -> None:
         """The count-only configs match the reference on counts into a bin range.
 
@@ -1530,7 +1529,7 @@ class TestCategoricalExclude:
         assert_array_equal(num_allowed, k - num_excluded, strict=False)
 
     @pytest.mark.parametrize('k', [1, 2, 3, 4, 17])
-    def test_one_or_none_allowed(self, keys: split, k: int, subtests: SubTests) -> None:
+    def test_one_or_none_allowed(self, keys: split, k: int, subtests: Subtests) -> None:
         """Check the edge cases with at most one allowed value."""
         n = 100
         logits = random.normal(keys.pop(), (k,))
@@ -1956,7 +1955,7 @@ class TestMultichain:
         init_kwargs: dict,
         num_chains: int | None,
         shard_data: bool,
-        subtests: SubTests,
+        subtests: Subtests,
         keys: split,
     ) -> None:
         """Create a multichain `State` with `init` and step it once."""
@@ -3468,7 +3467,7 @@ def avg_max_tree_depth(
     ],
     ids=str,
 )
-def test_joint_distribution(keys: split, case: GewekeCase, subtests: SubTests) -> None:
+def test_joint_distribution(keys: split, case: GewekeCase, subtests: Subtests) -> None:
     """Check `step` keeps parameters and data jointly distributed as the model.
 
     Many independent chains start from draws of the model, and alternate

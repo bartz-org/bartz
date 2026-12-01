@@ -46,7 +46,7 @@ from jaxtyping import Key, Shaped
 from numpy.testing import assert_array_less
 from numpy.typing import ArrayLike
 from packaging.version import Version
-from pytest_subtests import SubTests
+from pytest import Subtests  # noqa: PT013
 from scipy import stats
 
 import bartz.stochtree as bst
@@ -488,7 +488,7 @@ def test_sample_sigma2_leaf(
     outcome: Literal['continuous', 'binary'],
     num_chains: int,
     keys: split,
-    subtests: SubTests,
+    subtests: Subtests,
 ) -> None:
     """Stochtree's default `sample_sigma2_leaf=True` samples the leaf variance."""
     is_probit = outcome == 'binary'
@@ -965,7 +965,7 @@ def comparison(request: pytest.FixtureRequest, keys: split) -> _Comparison:
     'comparison', ['continuous', 'binary', 'continuous-leaf'], indirect=True
 )
 def test_compare_with_stochtree(
-    comparison: _Comparison, subtests: SubTests, capsys: pytest.CaptureFixture[str]
+    comparison: _Comparison, subtests: Subtests, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """bartz.stochtree mixes with stochtree; per-output Rhat stays near 1.
 
@@ -1033,7 +1033,7 @@ def test_compare_with_stochtree(
 
 
 def _check_interface_matches(
-    comparison: _Comparison, *, subtests: SubTests, capsys: pytest.CaptureFixture[str]
+    comparison: _Comparison, *, subtests: Subtests, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Check the descriptive outputs and the output shapes match stochtree."""
     outcome = comparison.outcome
@@ -2176,7 +2176,7 @@ def _sample_bcf(
     return m
 
 
-def test_bcf_smoke(bcf_data: _BCFData, keys: split, subtests: SubTests) -> None:
+def test_bcf_smoke(bcf_data: _BCFData, keys: split, subtests: Subtests) -> None:
     """Sample a continuous BCF model and check the cached outputs."""
     data = bcf_data
     m = _sample_bcf(data, keys.pop())
@@ -2213,7 +2213,7 @@ def test_bcf_smoke(bcf_data: _BCFData, keys: split, subtests: SubTests) -> None:
         assert_close_matrices(pred['y_hat'], nnone(m.y_hat_test), rtol=1e-6)
 
 
-def test_bcf_predict(bcf_data: _BCFData, keys: split, subtests: SubTests) -> None:
+def test_bcf_predict(bcf_data: _BCFData, keys: split, subtests: Subtests) -> None:
     """Check `predict`'s terms, types and scales, and the methods built on it."""
     data = bcf_data
     m = _sample_bcf(data, keys.pop(), test=False)
@@ -2263,7 +2263,7 @@ def test_bcf_predict(bcf_data: _BCFData, keys: split, subtests: SubTests) -> Non
 
 
 def test_bcf_interval_and_predictive(
-    bcf_data: _BCFData, keys: split, subtests: SubTests
+    bcf_data: _BCFData, keys: split, subtests: Subtests
 ) -> None:
     """Check the posterior intervals and the posterior predictive draws."""
     data = bcf_data
@@ -2362,7 +2362,7 @@ def test_bcf_binary(keys: split) -> None:
 
 @pytest.mark.parametrize('outcome', ['continuous', 'binary'])
 def test_bcf_priors(
-    outcome: Literal['continuous', 'binary'], keys: split, subtests: SubTests
+    outcome: Literal['continuous', 'binary'], keys: split, subtests: Subtests
 ) -> None:
     """The priors of `bcf` follow stochtree's settings and defaults."""
     is_probit = outcome == 'binary'
@@ -2595,7 +2595,7 @@ def test_bcf_outcome_scale_from_bcf(bcf_data: _BCFData, keys: split) -> None:
 
 
 def test_bcf_no_standardize_prior_centered_at_zero(
-    bcf_data: _BCFData, keys: split, subtests: SubTests, monkeypatch: pytest.MonkeyPatch
+    bcf_data: _BCFData, keys: split, subtests: Subtests, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without standardization, the prognostic forest prior is centered at 0 like in stochtree."""
     # Patch a stochtree bug. Without standardization, stochtree 0.4.5 starts
@@ -2758,7 +2758,7 @@ def test_bcf_x64(bcf_data: _BCFData) -> None:
         bst.BCFModel().sample(*args64, **_SAMPLE_KW)
 
 
-def test_bcf_input_errors(bcf_data: _BCFData, subtests: SubTests) -> None:
+def test_bcf_input_errors(bcf_data: _BCFData, subtests: Subtests) -> None:
     """Unsupported or inconsistent inputs raise before running the MCMC."""
     data = bcf_data
     args = data.X_train, data.Z_train, data.y_train, data.pihat_train
@@ -2902,7 +2902,7 @@ def bcf_comparison(request: pytest.FixtureRequest, keys: split) -> _BCFCompariso
 )
 def test_bcf_compare_with_stochtree(
     bcf_comparison: _BCFComparison,
-    subtests: SubTests,
+    subtests: Subtests,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """bartz.stochtree.BCFModel mixes with stochtree; per-output Rhat stays near 1.
@@ -2945,7 +2945,7 @@ def test_bcf_compare_with_stochtree(
 def _check_bcf_description_matches(
     comparison: _BCFComparison,
     *,
-    subtests: SubTests,
+    subtests: Subtests,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Check the attributes and the descriptive outputs match stochtree."""
@@ -3000,7 +3000,7 @@ def _check_bcf_description_matches(
         assert re.sub(number, '#', bz_out) == re.sub(number, '#', st_out)
 
 
-def _check_bcf_shapes_match(comparison: _BCFComparison, *, subtests: SubTests) -> None:
+def _check_bcf_shapes_match(comparison: _BCFComparison, *, subtests: Subtests) -> None:
     """Check the outputs of the methods have the same shapes as in stochtree."""
     st_model = comparison.st_model
     bz_model = comparison.bz_model

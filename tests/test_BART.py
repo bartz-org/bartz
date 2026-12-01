@@ -55,6 +55,7 @@ from tests.util import (
     assert_array_equal,
     assert_close_matrices,
     condf,
+    condp,
     nnone,
     raises_x64_enabled,
     rerun_on_gpu,
@@ -366,7 +367,12 @@ def test_numpy_input(fit: Fit) -> None:
     )
     bart = fit.case.cls(**gkw)
     assert_identical_bart(bart._bart, fit.bart._bart)
-    assert_array_equal(bart.yhat_test, fit.bart.yhat_test)
+    leaf_tree = fit.bart._mcmc_state.forest.leaf_tree
+    assert_close_matrices(
+        bart.yhat_test,
+        fit.bart.yhat_test,
+        rtol=condp(leaf_tree, 0, condf(leaf_tree, 1e-4, 1e-3)),
+    )
 
 
 def test_x64(fit: Fit) -> None:

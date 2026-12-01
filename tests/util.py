@@ -35,7 +35,7 @@ from signal import SIGINT, signal
 from threading import Event, Thread
 from time import monotonic
 from types import FrameType
-from typing import Any, TypeVar
+from typing import Any, Generic, TypeVar
 
 import jax
 import numpy as np
@@ -158,6 +158,30 @@ def rerun_on_gpu(*_: object) -> bool:
     reproducible, so retrying there would only hide intermittent failures.
     """
     return get_default_device().platform == 'gpu'
+
+
+class RerunFresh(Generic[_T]):
+    """Share a costly fixture value across tests, but rebuild it when a test is rerun.
+
+    Reruns of flaky tests set up the function-scoped fixtures again, but reuse
+    the wider-scoped ones, so a shared value that caused the failure would make
+    every rerun fail the same way. Return this from a wide-scoped fixture, and
+    serve the value from a function-scoped fixture with `get`.
+    """
+
+    def __init__(self, make: Callable[[], _T]) -> None:
+        self._make = make
+        self._shared = make()
+        self._served: set[str] = set()
+
+    def get(self, request: pytest.FixtureRequest) -> _T:
+        """Return the shared value on a test's first attempt, a new one on reruns."""
+        nodeid = request.node.nodeid
+        if nodeid in self._served:
+            return self._make()
+        else:
+            self._served.add(nodeid)
+            return self._shared
 
 
 @partial(jit, static_argnums=1)

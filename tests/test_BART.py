@@ -51,6 +51,7 @@ from bartz.prepcovars import GivenSplitsBinner, RangeEvenBinner, UniqueQuantileB
 from bartz.testing import gen_data
 from tests.test_interface import GEN_KW, assert_identical_bart
 from tests.util import (
+    RerunFresh,
     assert_allclose,
     assert_array_equal,
     assert_close_matrices,
@@ -335,12 +336,23 @@ CASE_NAMES = ('wbart', 'pbart', 'custom')
 
 
 @pytest.fixture(scope='module', params=CASE_NAMES)
-def fit(request: pytest.FixtureRequest) -> Fit:
-    """Return a fitted configuration, shared by the tests that do not modify it."""
+def shared_fit(request: pytest.FixtureRequest) -> RerunFresh[Fit]:
+    """Fit each configuration once for all the tests in the module."""
     # module-scoped, so the seed can't come from the `keys` fixture
     key = random.fold_in(random.key(0x2B6E1F07), CASE_NAMES.index(request.param))
     case = make_case(key, request.param)
-    return Fit(case=case, bart=case.cls(**case.gkw), ref=Bart(**case.bkw))
+    return RerunFresh(
+        lambda: Fit(case=case, bart=case.cls(**case.gkw), ref=Bart(**case.bkw))
+    )
+
+
+@pytest.fixture
+def fit(shared_fit: RerunFresh[Fit], request: pytest.FixtureRequest) -> Fit:
+    """Return a fitted configuration, shared by the tests that do not modify it.
+
+    If the test is a rerun, fit afresh, see `RerunFresh`.
+    """
+    return shared_fit.get(request)
 
 
 @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)

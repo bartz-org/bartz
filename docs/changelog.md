@@ -31,7 +31,7 @@ SOFTWARE.
 # Changelog
 
 
-## 0.15.0 TBD (2026-11-30)
+## 0.15.0 TBD (2026-12-01)
 
 - New high-level features in `Bart`
     - new method `Bart.score()`, with many scores, not just MSE

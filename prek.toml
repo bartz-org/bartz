@@ -75,7 +75,7 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "f368fb366ff7f2f808dd324b83a6d32267799e19"  # frozen: v0.17.2
+rev = "9026c9127e153371d7a78dfcb0c45ae2046a3d10"  # frozen: v0.17.6
 hooks = [
     { id = "ruff-check", args = ["--fix"] },
     { id = "ruff-format" },
@@ -93,12 +93,12 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/jsh9/pydoclint"
-rev = "871751487edc82248bd8ffdaef1aa0f09968102f"  # frozen: 0.11.1
+rev = "23559aa13b43576987f1bcdf28c533f74fd30c56"  # frozen: 0.12.0
 hooks = [{ id = "pydoclint", priority = "checks" }]
 
 [[repos]]
 repo = "https://github.com/henryiii/validate-pyproject-schema-store"
-rev = "d406c5ecbe73bed4e187cf9306d6060a47442d1f"  # frozen: 2026.10.23
+rev = "1ccff524cd7a8cd863b39d916f6d7ad47e5e667d"  # frozen: 2026.11.20
 hooks = [{ id = "validate-pyproject", priority = "checks" }]
 
 [[repos]]
@@ -113,7 +113,7 @@ hooks = [{ id = "gitlint" }]  # already defined to run in stage commit-msg
 # `rev` line right below the `repo` line, keep it there.
 [[repos]]
 repo = "https://github.com/astral-sh/uv-pre-commit"
-rev = "eeca16c54e09b4d9a848259e46bae14737944348"  # frozen: 0.13.5
+rev = "00eaed0068329eb6ca6bcb8de7b46c372d8d1c19"  # frozen: 0.13.9
 hooks = [{ id = "uv-lock" }]
 
 [[repos]]

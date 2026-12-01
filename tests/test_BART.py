@@ -340,19 +340,22 @@ def shared_fit(request: pytest.FixtureRequest) -> RerunFresh[Fit]:
     """Fit each configuration once for all the tests in the module."""
     # module-scoped, so the seed can't come from the `keys` fixture
     key = random.fold_in(random.key(0x2B6E1F07), CASE_NAMES.index(request.param))
-    case = make_case(key, request.param)
-    return RerunFresh(
-        lambda: Fit(case=case, bart=case.cls(**case.gkw), ref=Bart(**case.bkw))
-    )
+
+    def make(attempt: int) -> Fit:
+        case_key = random.fold_in(key, attempt) if attempt else key
+        case = make_case(case_key, request.param)
+        return Fit(case=case, bart=case.cls(**case.gkw), ref=Bart(**case.bkw))
+
+    return RerunFresh(make)
 
 
 @pytest.fixture
-def fit(shared_fit: RerunFresh[Fit], request: pytest.FixtureRequest) -> Fit:
+def fit(shared_fit: RerunFresh[Fit], attempt: int) -> Fit:
     """Return a fitted configuration, shared by the tests that do not modify it.
 
-    If the test is a rerun, fit afresh, see `RerunFresh`.
+    If the test is a rerun, fit a new configuration, see `RerunFresh`.
     """
-    return shared_fit.get(request)
+    return shared_fit.get(attempt)
 
 
 @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
@@ -399,6 +402,9 @@ def test_x64(fit: Fit) -> None:
         fit.bart.predict(fit.case.gkw['x_test'])
 
 
+@pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
+# on gpu, the eager and jitted runs round differently, and the chains may
+# diverge, in particular with float16 leaves; see `assert_identical_bart`
 def test_jit(fit: Fit) -> None:
     """Check that jitting around the whole wrapper works."""
 

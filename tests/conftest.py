@@ -25,6 +25,7 @@
 """Pytest configuration."""
 
 import sys
+from collections import Counter
 from contextlib import nullcontext
 from importlib.metadata import version
 from importlib.util import cache_from_source
@@ -113,6 +114,22 @@ config.update(
 )
 config.update('jax_persistent_cache_min_entry_size_bytes', -1)
 config.update('jax_persistent_cache_min_compile_time_secs', 0)
+
+_ATTEMPTS: Counter[str] = Counter()
+
+
+@pytest.fixture
+def attempt(request: pytest.FixtureRequest) -> int:
+    """
+    Return 0 on the first run of the test case, and 1, 2, ... on its reruns.
+
+    Reruns of flaky tests set up the function-scoped fixtures again, so this
+    counts the runs of each test case. Use it to draw a new case on a rerun.
+    """
+    nodeid = request.node.nodeid
+    count = _ATTEMPTS[nodeid]
+    _ATTEMPTS[nodeid] += 1
+    return count
 
 
 @pytest.fixture

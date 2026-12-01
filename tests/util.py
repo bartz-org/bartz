@@ -167,21 +167,25 @@ class RerunFresh(Generic[_T]):
     the wider-scoped ones, so a shared value that caused the failure would make
     every rerun fail the same way. Return this from a wide-scoped fixture, and
     serve the value from a function-scoped fixture with `get`.
+
+    Parameters
+    ----------
+    make
+        Build the value given the attempt number, see the `attempt` fixture: 0
+        for the shared value, and the number of the rerun otherwise, to draw an
+        independent value on each rerun.
     """
 
-    def __init__(self, make: Callable[[], _T]) -> None:
+    def __init__(self, make: Callable[[int], _T]) -> None:
         self._make = make
-        self._shared = make()
-        self._served: set[str] = set()
+        self._shared = make(0)
 
-    def get(self, request: pytest.FixtureRequest) -> _T:
+    def get(self, attempt: int) -> _T:
         """Return the shared value on a test's first attempt, a new one on reruns."""
-        nodeid = request.node.nodeid
-        if nodeid in self._served:
-            return self._make()
-        else:
-            self._served.add(nodeid)
+        if attempt == 0:
             return self._shared
+        else:
+            return self._make(attempt)
 
 
 @partial(jit, static_argnums=1)

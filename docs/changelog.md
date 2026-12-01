@@ -65,7 +65,7 @@ SOFTWARE.
     - multichain tree loop up to 2x faster at large `n` on cpu
     - on Python 3.15+, `import bartz` loads submodules lazily, ~20% faster import
 - WIP inference on the number of trees
-- New dependency `narwhals>=2.10.1`
+- New dependency `narwhals>=2.12.0`
 
 
 ## 0.14.0 Mom, these are not the bayesian causal forests I wanted! Even that weirdo girl in math class got cooler ones. Why are you always like this? (2026-11-03)

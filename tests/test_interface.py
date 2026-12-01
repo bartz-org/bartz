@@ -2210,7 +2210,10 @@ def test_predict(bkw: BartKW) -> None:
 
 
 def assert_close_with_nans(
-    actual: Float[ArrayLike, '*shape'], desired: Float[ArrayLike, '*shape'], rtol: float
+    actual: Float[ArrayLike, '*shape'],
+    desired: Float[ArrayLike, '*shape'],
+    rtol: float,
+    atol: float = 0.0,
 ) -> None:
     """Check `actual` and `desired` have NaN at the same places, and are close elsewhere."""
     nan = numpy.isnan(desired)
@@ -2219,8 +2222,13 @@ def assert_close_with_nans(
         numpy.where(nan, 0.0, actual),
         numpy.where(nan, 0.0, desired),
         rtol=rtol,
+        atol=atol,
         reduce_rank=True,
     )
+
+
+# `1 - mse / var` in float32 loses relative precision when the R^2 is close to 0
+R2_ATOL = 1e-5
 
 
 class Reference:
@@ -2267,6 +2275,7 @@ class Reference:
         kind: str,
         desired: Float[numpy.ndarray, '*shape'],
         rtol: float,
+        atol: float = 0.0,
         *,
         target: str = 'outcome',
         truth: Float32[Array, ' m'] | Float32[Array, 'k m'] | None = None,
@@ -2285,7 +2294,7 @@ class Reference:
         actual = numpy.asarray(actual, numpy.float64)
         if bkw.k is None and not kind.endswith('_joint') and kind != 'logloss':
             desired = desired.squeeze(1 if kind.startswith('loglik') else 0)
-        assert_close_with_nans(actual, desired, rtol)
+        assert_close_with_nans(actual, desired, rtol, atol)
 
     def check_predict(
         self,
@@ -2476,11 +2485,15 @@ class Reference:
         self, samples: Float[numpy.ndarray, 'ndpost k m'], key: Key[Array, '']
     ) -> tuple[
         Float32[Array, ' m'] | Float32[Array, 'k m'],
-        dict[str, tuple[Float[numpy.ndarray, '*shape'], float]],
+        dict[
+            str,
+            tuple[Float[numpy.ndarray, '*shape'], float]
+            | tuple[Float[numpy.ndarray, '*shape'], float, float],
+        ],
     ]:
         """Compute the scores of `samples` against truths spread around them.
 
-        Return the truths, and the scores with their tolerances.
+        Return the truths, and the scores with their rtol and optional atol.
         """
         # made-up truths rather than those of the DGP, to control their
         # spread such that some are covered and some not
@@ -2508,7 +2521,7 @@ class Reference:
         scores = dict(
             mse=(mse, 1e-5),
             rmse=(numpy.sqrt(mse), 1e-5),
-            r2=(1 - mse / numpy.var(t, axis=-1), 1e-5),
+            r2=(1 - mse / numpy.var(t, axis=-1), 1e-5, R2_ATOL),
             crps=(crps.mean(-1), 1e-5),
             pit=(pit, 1e-6),
             coverage=(coverage, 1e-6),
@@ -2609,7 +2622,7 @@ class TestScore:
         with subtests.test('rmse'):
             ref.check('rmse', numpy.sqrt(mse), 1e-5)
         with subtests.test('r2'):
-            ref.check('r2', 1 - mse / numpy.var(ref.y, axis=-1), 1e-5)
+            ref.check('r2', 1 - mse / numpy.var(ref.y, axis=-1), 1e-5, R2_ATOL)
         if bkw.any_binary:
             with subtests.test('brier'):
                 ref.check('brier', numpy.where(ref.binary, mse, numpy.nan), 1e-5)
@@ -2630,9 +2643,9 @@ class TestScore:
         ref = Reference(bart, bkw)
         samples = ref.mean_samples if target == 'mean' else ref.latent
         truth, scores = ref.sample_scores(samples, keys.pop())
-        for kind, (desired, rtol) in scores.items():
+        for kind, (desired, *tol) in scores.items():
             with subtests.test(kind):
-                ref.check(kind, desired, rtol, target=target, truth=truth)
+                ref.check(kind, desired, *tol, target=target, truth=truth)
 
     def test_train(self, bkw: BartKW) -> None:
         """Scoring on 'train' matches scoring on the training predictors as new data."""

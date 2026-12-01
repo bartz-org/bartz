@@ -305,7 +305,7 @@ dev = [
     { name = "rich", specifier = ">=14.2.0" },
     { name = "shellcheck-py", specifier = ">=0.11.0.1" },
     { name = "snakeviz", specifier = ">=2.2.2" },
-    { name = "sphinx", specifier = ">=9.0.0" },
+    { name = "sphinx", specifier = ">=8.2.3" },
     { name = "sphinx-autodoc-typehints", specifier = ">=3.5.2" },
     { name = "stochtree", specifier = ">=0.4.2" },
     { name = "ty", specifier = ">=0.0.1a7" },

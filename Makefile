@@ -58,6 +58,11 @@ OLD_DATE = 2025-12-01T00:00:00Z
 OLD_DELAY_DAYS = 365
 BUMP_PYTHON_VERSION_DATE = 10-31
 NUM_SUPPORTED_PYTHON_RELEASES = 5
+# WORKAROUND(myst-nb<1.4.0): sphinx 9.0.0 predates OLD_DATE, but myst-parser
+# 5.0.0, the oldest one (pulled in by myst-nb) that supports sphinx 9, does not,
+# so hold the sphinx floor below 9. myst-nb 1.4.0 is newer than myst-parser
+# 5.0.0, so the hold is moot once it's the myst-nb floor.
+OLD_HOLDS = --hold='sphinx<9'
 OLD_PYTHON = $(shell grep 'requires-python' pyproject.toml | sed 's/.*>=\([0-9.]*\).*/\1/')
 # WORKAROUND(stochtree<=0.4.2): 0.4.2 is the oldest stochtree whose probit output
 # matches bartz, but it is newer than OLD_DATE, so the old toolchain cannot
@@ -299,7 +304,7 @@ CONFIG_RUN = uv run --frozen --isolated --only-group config python -m
 .PHONY: update-python-deps
 update-python-deps:
 	$(CONFIG_RUN) config.update_python_version --bump-date=$(BUMP_PYTHON_VERSION_DATE) --num-supported=$(NUM_SUPPORTED_PYTHON_RELEASES) --today=$(TODAY)
-	$(CONFIG_RUN) config.update_oldest_deps --min-old-date=$(OLD_DATE) --delay-days=$(OLD_DELAY_DAYS) --today=$(TODAY)
+	$(CONFIG_RUN) config.update_oldest_deps --min-old-date=$(OLD_DATE) --delay-days=$(OLD_DELAY_DAYS) --today=$(TODAY) $(OLD_HOLDS)
 	$(CONFIG_RUN) config.update_cooldown --today=$(TODAY) --cooldown-days=$(COOLDOWN_DAYS)
 	uv lock --upgrade
 

@@ -2923,13 +2923,9 @@ def test_bcf_compare_with_stochtree(
     st_model = bcf_comparison.st_model
     bz_model = bcf_comparison.bz_model
     # stochtree mixes slowly with probit or adaptive coding: with other
-    # seeds, its Rhat against itself reaches 1.07 and 1.1 respectively
-    if bz_model.adaptive_coding:
-        threshold = 1.2
-    elif bcf_comparison.outcome == 'binary':
-        threshold = 1.1
-    else:
-        threshold = 1.05
+    # seeds, its Rhat against itself reaches 1.07 and 1.1 respectively; even
+    # with a continuous outcome, about 1 seed in 10 exceeds 1.05 against bartz
+    threshold = 1.2 if bz_model.adaptive_coding else 1.1
 
     with subtests.test('y_bar'):
         assert_allclose(bz_model.y_bar, st_model.y_bar, rtol=1e-5)
@@ -2944,7 +2940,7 @@ def test_bcf_compare_with_stochtree(
             bz_sigma = np.sqrt(np.asarray(bz_model.global_var_samples))
             st_sigma = np.sqrt(np.asarray(st_model.global_var_samples))
             rhat = _rhat_two_chains(bz_sigma[None, :], st_sigma[None, :])
-            assert_array_less(rhat, 1.05)
+            assert_array_less(rhat, 1.1)
 
     _check_bcf_description_matches(bcf_comparison, subtests=subtests, capsys=capsys)
     _check_bcf_shapes_match(bcf_comparison, subtests=subtests)

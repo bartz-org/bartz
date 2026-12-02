@@ -131,6 +131,38 @@ def test_random_keys_are_consumed(
     assert len(keys) == 126
 
 
+class ForcedRerun(Exception):
+    """Failure raised on purpose to make a flaky test rerun."""
+
+
+def is_forced_rerun(err: tuple[type[BaseException], ...], *_: object) -> bool:
+    """Rerun filter for `pytest.mark.flaky` that retries only `ForcedRerun`."""
+    return issubclass(err[0], ForcedRerun)
+
+
+ATTEMPT_KEYS: list[tuple[int, Shaped[Array, '...'], Shaped[Array, '...']]] = []
+
+
+@pytest.mark.flaky(max_runs=3, rerun_filter=is_forced_rerun)
+def test_keys_per_attempt(keys_per_attempt: split, keys: split, attempt: int) -> None:
+    """Check `keys_per_attempt` changes on each rerun, while `keys` does not.
+
+    The test fails on purpose on its first two attempts to get rerun.
+    """
+    ATTEMPT_KEYS.append(
+        (attempt, random.key_data(keys.pop()), random.key_data(keys_per_attempt.pop()))
+    )
+    if attempt < 2:
+        raise ForcedRerun
+
+    attempts, same, different = zip(*ATTEMPT_KEYS, strict=True)
+    assert attempts == (0, 1, 2)
+    for k in same[1:]:
+        assert_array_equal(k, same[0])
+    for i, j in [(0, 1), (0, 2), (1, 2)]:
+        assert not numpy.array_equal(different[i], different[j])
+
+
 class TestJaxNoCopyBehavior:
     """Check whether jax makes actual copies of arrays in various conditions."""
 

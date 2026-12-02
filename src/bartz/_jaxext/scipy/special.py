@@ -57,6 +57,8 @@ def _castto(
     return newfunc
 
 
+# WORKAROUND(jax<0.12.1): consider jax.scipy.special.gammainccinv, but first
+# check its compilation time and run time, its implementation is complex
 @jit
 def gammainccinv(
     a: Float[ArrayLike, '...'], y: Float[ArrayLike, '...']

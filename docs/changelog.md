@@ -31,6 +31,43 @@ SOFTWARE.
 # Changelog
 
 
+## 0.15.0 TBD (2026-12-02)
+
+- New high-level features in `Bart`
+    - new method `Bart.score()`, with many scores, not just MSE
+    - new `Bart.predict()` kinds, incl. intervals and covariance matrices
+    - change depth convention to use the common one
+    - ignore a predictor by setting its weight to zero in `varprob`
+    - automatically shard multiple chains when multiple gpus are available, instead of just on cpu
+- New features in the `bcf` submodule
+    - many new parameters similar to those in `Bart`
+    - public low-level API in `bartz.bcf`: `init_bcf()` `step_bcf()`, `BCFState`, `BCFBurninTrace`, `BCFMainTrace`
+- Cover more stochtree API in the `stochtree` compat submodule
+    - add all the `BARTModel` API supported by bartz
+    - add `BCFModel`
+    - support all major dataframes libraries instead of just pandas and polars
+- Bug fixes
+    - automatic chain sharding now takes into account cpu quotas instead of assuming all cores are available
+    - `RangeEvenBinner` disables constant predictors
+    - ignore blocked predictors, some parts of the MCMC still counted them
+    - support disabling all predictors
+    - with depth at least 9, non-growable leaves were rarely (prob < 1e-6) proposed for growing
+    - fix `init()` segfault with a 1-device mesh on a device different than the one of the input arrays
+    - fix `init()` failing to move committed input arrays to another device
+    - workaround for an xla crash with multiple cpu devices with jax file compilation cache in jax < 0.12.1
+    - make `TqdmCallback` thread-safe
+    - the inputs to `BARTModel.sample()` and `BARTModel.predict()` may now use different dataframe libraries
+    - stochtree: `observation_weights` disabled because its behavior in actual stochtree is too ill-defined
+    - a failed `BARTModel.sample()` call does not corrupt a previous fit
+- Performance improvements
+    - halve the memory used to store leaves
+    - major accuracy, speed, and memory improvements with variable selection in high `p`
+    - multichain tree loop up to 2x faster at large `n` on cpu
+    - on Python 3.15+, `import bartz` loads submodules lazily, ~20% faster import
+- WIP inference on the number of trees
+- New dependency `narwhals>=2.12.0`
+
+
 ## 0.14.0 Mom, these are not the bayesian causal forests I wanted! Even that weirdo girl in math class got cooler ones. Why are you always like this? (2026-11-03)
 
 - Polish the `bcf` submodule; main things to know:

@@ -41,7 +41,7 @@ from jax import jit, lax, random, tree, vmap
 from jax.scipy.special import ndtr
 from jax.tree_util import KeyPath, keystr
 from jaxtyping import Array, ArrayLike, Float, Float32, Key, Shaped
-from pytest_subtests import SubTests
+from pytest import Subtests  # noqa: PT013
 from scipy import special, stats
 from scipy.stats import ks_1samp
 
@@ -554,7 +554,7 @@ class TestBcf:
         assert_close_matrices(preds_auto['mu'], manual_mu_unscaled, rtol=1e-4)
         assert_close_matrices(preds_auto['tau'], manual_tau_unscaled, rtol=1e-4)
 
-    def test_scale_shift(self, keys: split, subtests: SubTests) -> None:
+    def test_scale_shift(self, keys: split, subtests: Subtests) -> None:
         """Check that an affine map of the inputs maps the outputs accordingly.
 
         All the default priors are calibrated on the data, so the model is
@@ -655,7 +655,7 @@ class TestBcf:
         assert_allclose(model_std.offset, m + loc['offset'] * s, rtol=1e-5)
         assert_allclose(model_raw.offset, m + loc['offset'] * s, rtol=1e-5)
 
-    def test_chains_convergence(self, keys: split, subtests: SubTests) -> None:
+    def test_chains_convergence(self, keys: split, subtests: Subtests) -> None:
         """Two chains agree (Rhat near 1) without being identical."""
         n = 100
         train = gen_bcf_data(keys.pop(), n=n)
@@ -852,7 +852,7 @@ class TestBcf:
     def test_joint_distribution(
         self,
         keys: split,
-        subtests: SubTests,
+        subtests: Subtests,
         outcome_type: Literal['continuous', 'binary'],
         adaptive_coding: bool,
     ) -> None:
@@ -1028,7 +1028,7 @@ class TestBcf:
 
     @pytest.mark.parametrize('num_chains', [None, 2])
     def test_run_mcmc_restartable(
-        self, keys: split, subtests: SubTests, num_chains: int | None
+        self, keys: split, subtests: Subtests, num_chains: int | None
     ) -> None:
         """Check splitting a BCF `run_mcmc` run and chunking it do not matter."""
         train = gen_bcf_data(keys.pop(), n=N_TRAIN)
@@ -1308,7 +1308,7 @@ class TestBcf:
         assert relative_rmse(tau_hat, test.tau) < 0.4
         assert relative_rmse(mu_hat, test.mu) < 0.35
 
-    def test_predict_potential_outcomes(self, keys: split, subtests: SubTests) -> None:
+    def test_predict_potential_outcomes(self, keys: split, subtests: Subtests) -> None:
         """Tests posterior predictive potential outcome sampling in BCF."""
         train, test = split_bcf_data(
             gen_bcf_data(keys.pop(), n=N_TRAIN + N_TEST), N_TRAIN
@@ -1383,7 +1383,7 @@ class TestBcf:
                     )
 
     def test_binary_model(
-        self, keys: split, subtests: SubTests, tmp_path: Path
+        self, keys: split, subtests: Subtests, tmp_path: Path
     ) -> None:
         """Tests binary BCF end-to-end (initialization, offset, and predictions)."""
         # Generate data with non-trivial positive rate (~70% positive)

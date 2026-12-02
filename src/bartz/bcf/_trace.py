@@ -73,10 +73,10 @@ class BCFMainTrace(BCFBurninTrace):
     """Main trace of the BCF MCMC, with the trees of both forests."""
 
     # the fields are frozen, so narrowing their types is sound
-    mu: MainTrace  # ty:ignore[invalid-mutable-override]
+    mu: MainTrace  # ty:ignore[incompatible-mutable-override]
     """The trace of the prognostic forest."""
 
-    tau: MainTrace  # ty:ignore[invalid-mutable-override]
+    tau: MainTrace  # ty:ignore[incompatible-mutable-override]
     """The trace of the treatment forest."""
 
     @classmethod

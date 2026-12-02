@@ -80,6 +80,10 @@ FROZEN = {
     'bart_v1.outputs.npz': '2a579e63d8f3d6fe1756db0345016435149fdbf212256af57928be71360982c3',
     'bcf_v1.npz': 'be685f1157cdb0d8c1badbaa1f5de1d29d4c1678661c065271933045c01562bb',
     'bcf_v1.outputs.npz': 'b980cdc25f22cbc53533ebb2713f991fcd31bd6d538bd9b8ab467b17c42e3a16',
+    'bart_v2.npz': 'f835dd74d7bcb31fab509edcc496b7f6d3db4ca21465c9ebb370c6fe6ac9e2a6',
+    'bart_v2.outputs.npz': 'a9dca9a92ee7284a35eee0f655f05d42b366d99b82c878d1a2983017727ff8e5',
+    'bcf_v2.npz': 'dca9b782c3ba9df9ec234919e56961610ecbc7b5be0f0d4b5da10c4c03633ede',
+    'bcf_v2.outputs.npz': '11b0134086547e2b6a527f04d587e81bdddd9cf45db60b835a3e3e758128c094',
 }
 
 

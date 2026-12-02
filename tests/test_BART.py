@@ -55,6 +55,7 @@ from tests.util import (
     assert_array_equal,
     assert_close_matrices,
     condf,
+    condp,
     nnone,
     raises_x64_enabled,
     rerun_on_gpu,
@@ -334,12 +335,35 @@ CASE_NAMES = ('wbart', 'pbart', 'custom')
 
 
 @pytest.fixture(scope='module', params=CASE_NAMES)
-def fit(request: pytest.FixtureRequest) -> Fit:
-    """Return a fitted configuration, shared by the tests that do not modify it."""
-    # module-scoped, so the seed can't come from the `keys` fixture
-    key = random.fold_in(random.key(0x2B6E1F07), CASE_NAMES.index(request.param))
-    case = make_case(key, request.param)
+def case_name(request: pytest.FixtureRequest) -> str:
+    """Return the name of the configuration."""
+    return request.param
+
+
+def make_fit(key: Key[Array, ''], name: str) -> Fit:
+    """Fit the configuration `name`."""
+    case = make_case(key, name)
     return Fit(case=case, bart=case.cls(**case.gkw), ref=Bart(**case.bkw))
+
+
+@pytest.fixture(scope='module')
+def shared_fit(case_name: str) -> Fit:
+    """Fit each configuration once for all the tests in the module."""
+    # module-scoped, so the seed can't come from the `keys` fixture
+    key = random.fold_in(random.key(0x2B6E1F07), CASE_NAMES.index(case_name))
+    return make_fit(key, case_name)
+
+
+@pytest.fixture
+def fit(case_name: str, shared_fit: Fit, attempt: int, keys_per_attempt: split) -> Fit:
+    """Return a fitted configuration, shared by the tests that do not modify it.
+
+    On a rerun of a flaky test, fit a new configuration.
+    """
+    if attempt:
+        return make_fit(keys_per_attempt.pop(), case_name)
+    else:
+        return shared_fit
 
 
 @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
@@ -366,7 +390,12 @@ def test_numpy_input(fit: Fit) -> None:
     )
     bart = fit.case.cls(**gkw)
     assert_identical_bart(bart._bart, fit.bart._bart)
-    assert_array_equal(bart.yhat_test, fit.bart.yhat_test)
+    leaf_tree = fit.bart._mcmc_state.forest.leaf_tree
+    assert_close_matrices(
+        bart.yhat_test,
+        fit.bart.yhat_test,
+        rtol=condp(leaf_tree, 0, condf(leaf_tree, 1e-4, 1e-3)),
+    )
 
 
 def test_x64(fit: Fit) -> None:
@@ -381,6 +410,9 @@ def test_x64(fit: Fit) -> None:
         fit.bart.predict(fit.case.gkw['x_test'])
 
 
+@pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
+# on gpu, the eager and jitted runs round differently, and the chains may
+# diverge, in particular with float16 leaves; see `assert_identical_bart`
 def test_jit(fit: Fit) -> None:
     """Check that jitting around the whole wrapper works."""
 

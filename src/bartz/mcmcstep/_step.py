@@ -1572,7 +1572,15 @@ def accept_moves_sequential_stage(
 
     # permute back output arrays with a tree axis to storage order
     if order is not None:
-        inverse = jnp.argsort(order)
+        # invert the permutation with a scatter, not `argsort`: since jax
+        # 0.11.2, xla:gpu rewrites `argsort(order)` into a scatter that indexes
+        # the chains in the dtype of `order`, which wraps around with many
+        # chains (openxla/xla#54126)
+        inverse = (
+            jnp.zeros_like(order)
+            .at[order]
+            .set(minimal_unsigned_arange(num_trees), unique_indices=True)
+        )
         pertree_out = tree.map(lambda y: y[inverse, ...], pertree_out)
 
     # store the results in `state` and `moves`, then return

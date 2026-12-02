@@ -497,7 +497,7 @@ class RangeEvenBinner(Binner):
 
     # `AbstractVar` admits a property implementation
     @property
-    def _splits(self) -> Real[Array, 'p m']:  # ty:ignore[invalid-property-type-override]
+    def _splits(self) -> Real[Array, 'p m']:  # ty:ignore[incompatible-property-override]
         """Materialize the cutpoints. Intended for testing only, not library use.
 
         The cutpoints are not stored: `bin` works arithmetically from the

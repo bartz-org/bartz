@@ -29,7 +29,9 @@ for each dependency declared in pyproject.toml, picks the latest final release
 whose earliest file upload is strictly before OLD_DATE, and rewrites the
 lower bounds in pyproject.toml and the OLD_DATE line in the Makefile.
 Bounds only move forward: per-dep, the chosen version is max(pypi_candidate,
-current lower bound).
+current lower bound). A `--hold` requirement, e.g. `sphinx<9`, restricts the
+candidates of its package, for when the latest release before OLD_DATE cannot be
+installed together with the other dependencies available at OLD_DATE.
 """
 
 import argparse
@@ -41,7 +43,9 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
+from packaging.requirements import Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from config._common import format_utc, lower_bound, parse_datetime
@@ -156,12 +160,12 @@ def release_supports_python(files: list[dict], oldest_python: Version) -> bool:
 
 
 def latest_before(
-    name: str, cutoff: datetime.datetime, oldest_python: Version
+    name: str, cutoff: datetime.datetime, oldest_python: Version, hold: SpecifierSet
 ) -> Version | None:
     """Return the latest final release of `name` matching the constraints.
 
-    The release must have earliest upload strictly before `cutoff` and must
-    support `oldest_python`.
+    The release must have earliest upload strictly before `cutoff`, must
+    support `oldest_python`, and must satisfy `hold`.
     """
     data = fetch_pypi(name)
     candidates: list[Version] = []
@@ -171,6 +175,8 @@ def latest_before(
         except InvalidVersion:
             continue
         if v.is_prerelease or v.is_devrelease:
+            continue
+        if v not in hold:
             continue
         if not files:
             continue
@@ -238,7 +244,7 @@ def update_makefile_old_date(makefile_path: Path, new_date: datetime.datetime) -
     return True
 
 
-def main() -> int:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         '--min-old-date',
@@ -255,10 +261,22 @@ def main() -> int:
         type=parse_datetime,
         help='RFC 3339 timestamp (with timezone); reference instant for the policy.',
     )
+    parser.add_argument(
+        '--hold',
+        action='append',
+        default=[],
+        type=Requirement,
+        help='Requirement, e.g. `sphinx<9`, the new floor must satisfy; repeatable.',
+    )
     parser.add_argument('--pyproject', type=Path, default=Path('pyproject.toml'))
     parser.add_argument('--makefile', type=Path, default=Path('Makefile'))
     parser.add_argument('--dry-run', action='store_true')
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    holds = {canonicalize_name(r.name): r.specifier for r in args.hold}
 
     new_old_date = compute_old_date(args.min_old_date, args.delay_days, args.today)
     print(f'OLD_DATE: {format_utc(args.min_old_date)} -> {format_utc(new_old_date)}')
@@ -278,12 +296,18 @@ def main() -> int:
             seen.add(r)
             reqs.append(r)
 
+    names = {canonicalize_name(parse_requirement(r)[0]) for r in reqs}
+    if unknown := holds.keys() - names:
+        msg = f'held packages are not dependencies: {", ".join(sorted(unknown))}'
+        raise ValueError(msg)
+
     updates: list[tuple[str, str]] = []
     rows: list[tuple[str, str, str]] = []
     for req_str in reqs:
         name, extras, floor, rest = parse_requirement(req_str)
+        hold = holds.get(canonicalize_name(name), SpecifierSet())
         try:
-            pypi_cand = latest_before(name, new_old_date, oldest_python)
+            pypi_cand = latest_before(name, new_old_date, oldest_python, hold)
         except Exception as e:  # noqa: BLE001
             rows.append((name, 'error', str(e)))
             continue

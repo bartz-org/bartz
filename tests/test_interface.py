@@ -2781,10 +2781,13 @@ class TestPredict:
         """Check the means and covariances against a float64 reference."""
         bart = Bart(**bkw.kw)
         ref = Reference(bart, bkw)
+        # the sample covariances use a matmul, which is less accurate on gpu
+        cov_rtol = condp(bart._mcmc_state.forest.leaf_tree, 1e-5, 1e-3)
         moments = ref.moments()
         for kind, desired in moments.items():
             with subtests.test(kind):
-                ref.check_predict(kind, desired, 1e-5)
+                sample_cov = kind in ('latent_cov', 'mean_cov', 'outcome_cov')
+                ref.check_predict(kind, desired, cov_rtol if sample_cov else 1e-5)
 
         if bkw.any_binary:
             with subtests.test('binary outcome_var'):

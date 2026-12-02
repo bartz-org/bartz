@@ -152,6 +152,12 @@ def keys(request: pytest.FixtureRequest) -> split:
     return split(key, 128)
 
 
+@pytest.fixture
+def keys_per_attempt(keys: split, attempt: int) -> split:
+    """Like `keys`, but different on each rerun of a flaky test, see `attempt`."""
+    return split(random.fold_in(keys.pop(), attempt), 128)
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Add custom command line options."""
     parser.addoption(

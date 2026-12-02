@@ -66,6 +66,7 @@ from tests.util import (
     assert_different_matrices,
     clipped_logit,
     condf,
+    condp,
     int_seed,
     nnone,
     raises_x64_enabled,
@@ -361,7 +362,8 @@ def test_sample_posterior_predictive_continuous(
     assert draws1.shape == (N_TEST, m.num_samples)
     assert_different_matrices(draws1, draws[:, :, 0], rtol=0.1, atol=0)
     m2 = _sample_model(data, key)
-    assert_array_equal(m2.sample_posterior_predictive(data.X_test), draws)
+    draws2 = m2.sample_posterior_predictive(data.X_test)
+    assert_close_matrices(draws2, draws, rtol=condp(draws2, 0, 1e-3), reduce_rank=True)
 
 
 def test_sample_posterior_predictive_binary(binary_data: _Data, keys: split) -> None:

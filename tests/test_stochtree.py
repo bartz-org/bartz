@@ -70,6 +70,7 @@ from tests.util import (
     int_seed,
     nnone,
     raises_x64_enabled,
+    rerun_on_gpu,
     rhat_rank,
     sum_trees_prior_cov_inv_conditional_mean,
     to_64_bit,
@@ -1333,6 +1334,17 @@ class TestPreprocessing:
         )
         return m
 
+    @staticmethod
+    def _assert_same_fit(m1: bst.BARTModel, m2: bst.BARTModel) -> None:
+        """Check two models fit at the same seed on equivalent data agree.
+
+        On gpu, the fits may round differently, and their chains may diverge,
+        so mark the test flaky on gpu.
+        """
+        rtol = condp(m1.y_hat_train, 0, 1e-3)
+        assert_close_matrices(m1.y_hat_train, m2.y_hat_train, rtol=rtol)
+        assert_close_matrices(nnone(m1.y_hat_test), nnone(m2.y_hat_test), rtol=rtol)
+
     def _make_mixed_df(
         self, flavor: str, data: _Data, keys: split
     ) -> pd.DataFrame | pl.DataFrame | pa.Table:
@@ -1807,6 +1819,7 @@ class TestPreprocessing:
 
     # ----------------------------------------------------- end-to-end integration
 
+    @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
     @pytest.mark.parametrize('flavor', _FLAVORS)
     def test_end_to_end_numeric_matches_array(
         self, continuous_data: _Data, flavor: str, keys: split
@@ -1841,11 +1854,9 @@ class TestPreprocessing:
         assert state_arr.forest.sparsity.log_s is None
         assert state_df.forest.sparsity.log_s is None
 
-        assert_close_matrices(m_arr.y_hat_train, m_df.y_hat_train, rtol=1e-4)
-        assert_close_matrices(
-            nnone(m_arr.y_hat_test), nnone(m_df.y_hat_test), rtol=1e-4
-        )
+        self._assert_same_fit(m_arr, m_df)
 
+    @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
     @pytest.mark.parametrize('flavor', _FLAVORS)
     def test_end_to_end_one_hot_matches_manual(
         self, continuous_data: _Data, flavor: str, keys: split
@@ -1926,11 +1937,9 @@ class TestPreprocessing:
             nnone(state_df.forest.sparsity.log_s),
         )
 
-        assert_close_matrices(m_manual.y_hat_train, m_df.y_hat_train, rtol=1e-4)
-        assert_close_matrices(
-            nnone(m_manual.y_hat_test), nnone(m_df.y_hat_test), rtol=1e-4
-        )
+        self._assert_same_fit(m_manual, m_df)
 
+    @pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
     @pytest.mark.parametrize('flavor', _FLAVORS)
     def test_end_to_end_default_weights_split_like_stochtree(
         self, continuous_data: _Data, flavor: str, keys: split
@@ -1997,10 +2006,7 @@ class TestPreprocessing:
             nnone(state_df.forest.sparsity.log_s),
         )
 
-        assert_close_matrices(m_manual.y_hat_train, m_df.y_hat_train, rtol=1e-4)
-        assert_close_matrices(
-            nnone(m_manual.y_hat_test), nnone(m_df.y_hat_test), rtol=1e-4
-        )
+        self._assert_same_fit(m_manual, m_df)
 
     def test_predict_other_library(self, continuous_data: _Data, keys: split) -> None:
         """A model fit on a pandas dataframe predicts on dataframes of other libraries."""

@@ -1,0 +1,9 @@
+{
+    "arch": "x86_64",
+    "cpu": "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz",
+    "machine": "5060ti-98eaa3c3b3fc",
+    "num_cpu": "28",
+    "os": "Linux 5.15.0-198-generic",
+    "ram": "67315785728",
+    "version": 1
+}

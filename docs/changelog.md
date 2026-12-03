@@ -31,7 +31,7 @@ SOFTWARE.
 # Changelog
 
 
-## 0.15.0 TBD (2026-12-03)
+## 0.15.0 The iron law of leaf storage (2026-12-03)
 
 - New high-level features in `Bart`
     - new method `Bart.score()`, with many scores, not just MSE

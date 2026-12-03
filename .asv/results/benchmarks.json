@@ -1,81 +1,18 @@
 {
-    "rmse.EvalGbart.track_mse": {
-        "code": "class EvalGbart:\n    def track_mse(self) -> float:\n        \"\"\"Return the RMSE for predictions on a test set.\"\"\"\n        key = random.key(2025_06_26_21_02)\n        keys = random.split(key, 30)\n        with redirect_stdout(StringIO()):  # bc we can't set printevery=None\n            return run_sim(keys, 50, 30, 5).item()",
-        "name": "rmse.EvalGbart.track_mse",
+    "rmse.EvalBart.track_mse": {
+        "code": "class EvalBart:\n    def track_mse(self) -> float:\n        \"\"\"Return the RMSE for predictions on a test set.\"\"\"\n        key = random.key(2025_06_26_21_02)\n        keys = random.split(key, 30)\n        return run_sim(keys, 50, 30, 5).item()",
+        "name": "rmse.EvalBart.track_mse",
         "param_names": [],
         "params": [],
         "timeout": 1000,
         "type": "track",
         "unit": "latent_var",
-        "version": "7f53ac52751858a05647717fd1a54fc370f83123ddf31f6a51fcfb41c1eee6bc"
+        "version": "97f0ee9e4a79c3fa0c73c8fe1493da266bea031eb1b7f755d99d48f7237e70ff"
     },
-    "speed.BartInit.time_init": {
-        "code": "class BartInit:\n    def time_init(self, *_: Any) -> None:\n        \"\"\"Time instantiating `Bart`.\"\"\"\n        with redirect_stdout(StringIO()):\n            bart = Bart(**self.kw)\n        block_bart(bart)\n\n    def setup(self, regime: Regime) -> None:\n        \"\"\"Generate the data and run once to warm-up.\"\"\"\n        p, n = self.shapes[regime]\n        keys = split(random.key(2026_10_27_17_42), 3)\n        self.kw: dict = dict(\n            x_train=random.normal(keys.pop(), (p, n)),\n            y_train=random.normal(keys.pop(), (n,)),\n            num_trees=NTREE,\n            n_save=0,\n            n_burn=0,\n            num_chains=None,\n            seed=keys.pop(),\n        )\n        block_until_ready(self.kw)\n        self.time_init()",
+    "speed.BartChains.time_bart": {
+        "code": "class BaseBart:\n    def time_bart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x, kind='mean_samples')\n                block_until_ready(ypred)\n            else:\n                bart = Bart(**self.kw)\n                block_until_ready(bart)\n\nclass BartChains:\n    def setup(self, nchains: int, shard: bool) -> None:  # ty:ignore[incompatible-method-override]\n        \"\"\"Set up to use or not multiple cpus.\"\"\"\n        # check there is support for multichain\n        if 'num_chains' not in signature(init).parameters:\n            # WORKAROUND(bartz<0.8.0): no built-in multichain support\n            msg = 'multichain not supported'\n            raise NotImplementedError(msg)\n    \n        # check there are enough devices to shard\n        if shard and get_device_count() < 2:\n            msg = 'Only one device, can not shard'\n            raise NotImplementedError(msg)\n    \n        # determine the arguments to set up sharding\n        if not shard:\n            # disable sharding unconditionally\n            kwargs = dict(num_chain_devices=None)\n        elif get_default_platform() == 'cpu':\n            # on cpu sharding is automatical, no arguments needed\n            kwargs = {}\n        else:\n            # on gpu shard explicitly\n            kwargs = dict(num_chain_devices=min(nchains, get_device_count()))\n    \n        super().setup(NITERS, nchains, 'warm', False, kwargs)",
         "min_run_count": 2,
-        "name": "speed.BartInit.time_init",
-        "number": 1,
-        "param_names": [
-            "regime"
-        ],
-        "params": [
-            [
-                "'large_n'",
-                "'large_p'"
-            ]
-        ],
-        "repeat": 0,
-        "rounds": 2,
-        "sample_time": 0.01,
-        "timeout": 120.0,
-        "type": "time",
-        "unit": "seconds",
-        "version": "d91ba2350f13e8866ac21ccf99fa4dfe96664ede0a326ce0cf2d8f7285656caa",
-        "warmup_time": 0.0
-    },
-    "speed.BaseGbart.time_gbart": {
-        "code": "class BaseGbart:\n    def time_gbart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x.T if X_N_BY_P else self.test.x)\n                block_until_ready(ypred)\n            else:\n                bart = gbart(**self.kw)\n                block_bart(bart)\n\n    def setup(\n        self,\n        niters: int = NITERS,\n        nchains: int = 1,\n        cache: Cache = 'warm',\n        predict: bool = False,\n        kwargs: Mapping[str, Any] = MappingProxyType({}),\n    ) -> None:\n        \"\"\"Prepare the arguments and run once to warm-up.\"\"\"\n        # check support for multiple chains\n        sig = signature(gbart)\n        support_multichain = 'mc_cores' in sig.parameters\n        if nchains != 1 and not support_multichain:\n            # WORKAROUND(bartz<0.8.0): mc_gbart (with mc_cores) was added in 0.8.0\n            msg = 'multi-chain not supported'\n            raise NotImplementedError(msg)\n    \n        # random seed\n        keys = split(random.key(2025_06_24_14_55))\n    \n        # generate simulated data\n        dgp = gen_data(\n            keys.pop(),\n            n=2 * N,\n            p=P,\n            k=1,\n            q=2,\n            lambda_=0,\n            sigma2_lin=0.4,\n            sigma2_quad=0.4,\n            sigma2_eps=0.2,\n        )\n        train, test = dgp.split()\n        block_until_ready((train, test))\n    \n        # arguments\n        self.kw: dict = dict(\n            x_train=train.x.T if X_N_BY_P else train.x,\n            y_train=train.y.squeeze(0),\n            ntree=NTREE,\n            nskip=niters // 2,\n            ndpost=(niters - niters // 2) * nchains,\n            seed=keys.pop(),\n        )\n        if support_multichain:\n            self.kw.update(mc_cores=nchains)\n        self.kw.update(kwargs)\n        block_until_ready(self.kw)\n    \n        # save information used to run predictions\n        self.predict = predict\n        if predict:\n            self.test = test\n            self.bart = gbart(**self.kw)\n            block_bart(self.bart)\n    \n        # decide how much to cold-start\n        match cache:\n            case 'cold':\n                clear_caches()\n            case 'warm':\n                self.time_gbart()\n            case _:\n                raise KeyError(cache)",
-        "min_run_count": 2,
-        "name": "speed.BaseGbart.time_gbart",
-        "number": 1,
-        "param_names": [
-            "niters"
-        ],
-        "params": [
-            []
-        ],
-        "repeat": 0,
-        "rounds": 2,
-        "sample_time": 0.01,
-        "timeout": 120.0,
-        "type": "time",
-        "unit": "seconds",
-        "version": "19ef77f55623149471875a8d2d5066ed48c6844169d9736835aa056f75679782",
-        "warmup_time": 0.0
-    },
-    "speed.BaseRunMcmc.time_run_mcmc": {
-        "code": "class BaseRunMcmc:\n    def time_run_mcmc(self, *_: Any) -> None:\n        \"\"\"Time running or compiling the function.\"\"\"\n        # capture stderr to suppress equinox's noisy traceback when the\n        # kill-canary error is raised as expected\n        captured = StringIO()\n        try:\n            with redirect_stderr(captured):\n                self.task()\n        except JaxRuntimeError as e:\n            is_expected = self.kill_canary in str(e)\n            if not is_expected:\n                sys.stderr.write(captured.getvalue())\n                raise\n        else:\n            sys.stderr.write(captured.getvalue())\n            if self.kill_niters is not None:\n                msg = 'expected JaxRuntimeError with canary not raised'\n                raise RuntimeError(msg)\n\n    def setup(\n        self,\n        kill_niters: int | None = None,\n        mode: Mode = 'run',\n        cache: Cache = 'warm',\n        kwargs: Mapping[str, Any] = MappingProxyType({}),\n        n: int = N,\n    ) -> None:\n        \"\"\"Prepare the arguments, compile the function, and run to warm-up.\"\"\"\n        kw: dict = dict(\n            key=random.key(2025_04_25_15_57),\n            bart=simple_init(P, n, NTREE),\n            n_save=NITERS,\n            n_burn=0,\n            n_skip=1,\n            callback=KillCallback(self.kill_canary, kill_niters),\n        )\n        kw.update(kwargs)\n    \n        # WORKAROUND(bartz<0.7.0): v0.6.0 used `inner_callback` instead of `callback`\n        params = signature(run_mcmc).parameters\n        if 'callback' not in params:\n            kw['inner_callback'] = kw.pop('callback')\n    \n        # WORKAROUND(bartz<0.11.0): `run_mcmc`'s `bart` argument was renamed `state`\n        state_arg = 'bart' if 'bart' in params else 'state'\n        if state_arg != 'bart':\n            kw[state_arg] = kw.pop('bart')\n    \n        # catch bug and skip if found\n        detect_zero_division_error_bug(kw)\n    \n        # prepare task to run in benchmark\n        match mode:\n            case 'compile':\n                static_argnames = ('n_save', 'n_skip', 'n_burn')\n                if 'callback' in params:\n                    static_argnames += ('callback',)\n                else:\n                    static_argnames += ('inner_callback',)\n                f = jit(run_mcmc, static_argnames=static_argnames)\n    \n                def task() -> None:\n                    f.clear_cache()\n                    f.lower(**kw).compile()\n            case 'run':\n    \n                def task() -> None:\n                    block_until_ready(run_mcmc(**kw))\n            case _:\n                raise KeyError(mode)\n        self.task = task\n        self.kill_niters = kill_niters\n    \n        # decide how much to cold-start\n        match cache:\n            case 'cold':\n                clear_caches()\n            case 'warm':\n                # prepare copies of the args because of buffer donation\n                key = jnp.copy(kw['key'])\n                bart = tree.map(jnp.copy, kw[state_arg])\n                self.time_run_mcmc()\n                # put copies in place of donated buffers\n                kw.update({'key': key, state_arg: bart})\n            case _:\n                raise KeyError(cache)",
-        "min_run_count": 2,
-        "name": "speed.BaseRunMcmc.time_run_mcmc",
-        "number": 1,
-        "param_names": [
-            "kill_niters"
-        ],
-        "params": [
-            []
-        ],
-        "repeat": 0,
-        "rounds": 2,
-        "sample_time": 0.01,
-        "timeout": 120.0,
-        "type": "time",
-        "unit": "seconds",
-        "version": "dabca34c3a42457ad5f6a5952c0f061f08e24e3d9c093abb4c2095116304bb46",
-        "warmup_time": 0.0
-    },
-    "speed.GbartChains.time_gbart": {
-        "code": "class BaseGbart:\n    def time_gbart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x.T if X_N_BY_P else self.test.x)\n                block_until_ready(ypred)\n            else:\n                bart = gbart(**self.kw)\n                block_bart(bart)\n\nclass GbartChains:\n    def setup(self, nchains: int, shard: bool) -> None:  # ty:ignore[invalid-method-override]\n        \"\"\"Set up to use or not multiple cpus.\"\"\"\n        # check there is support for multichain\n        if 'mc_cores' not in signature(gbart).parameters:\n            msg = 'multichain not supported'\n            raise NotImplementedError(msg)\n    \n        # check there are enough devices to shard\n        if shard and get_device_count() < 2:\n            msg = 'Only one device, can not shard'\n            raise NotImplementedError(msg)\n    \n        # determine the arguments to set up sharding\n        if not shard:\n            # disable sharding unconditionally\n            kwargs = dict(num_chain_devices=None)\n        elif get_default_platform() == 'cpu':\n            # on cpu sharding is automatical, no arguments needed\n            kwargs = {}\n        else:\n            # on gpu shard explicitly\n            kwargs = dict(num_chain_devices=min(nchains, get_device_count()))\n    \n        super().setup(NITERS, nchains, 'warm', False, dict(bart_kwargs=kwargs))",
-        "min_run_count": 2,
-        "name": "speed.GbartChains.time_gbart",
+        "name": "speed.BartChains.time_bart",
         "number": 1,
         "param_names": [
             "nchains",
@@ -99,13 +36,13 @@
         "timeout": 120.0,
         "type": "time",
         "unit": "seconds",
-        "version": "7c906d97f6d6479f2b638b37e1d4edc858c5cfcc1af3b171cb42ca6a2fb27153",
+        "version": "5cb6cdc25027330d60f64b299a459c11738acee50fef89f01617d5c1f2ef8d56",
         "warmup_time": 0.0
     },
-    "speed.GbartGeneric.time_gbart": {
-        "code": "class BaseGbart:\n    def time_gbart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x.T if X_N_BY_P else self.test.x)\n                block_until_ready(ypred)\n            else:\n                bart = gbart(**self.kw)\n                block_bart(bart)\n\nclass GbartGeneric:\n    def setup(self, nchains: int, cache: Cache, predict: bool) -> None:  # ty:ignore[invalid-method-override]\n        \"\"\"Set up to run `NITERS` iterations.\"\"\"\n        super().setup(NITERS, nchains, cache, predict)",
+    "speed.BartGeneric.time_bart": {
+        "code": "class BaseBart:\n    def time_bart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x, kind='mean_samples')\n                block_until_ready(ypred)\n            else:\n                bart = Bart(**self.kw)\n                block_until_ready(bart)\n\nclass BartGeneric:\n    def setup(self, nchains: int, cache: Cache, predict: bool) -> None:  # ty:ignore[incompatible-method-override]\n        \"\"\"Set up to run `NITERS` iterations.\"\"\"\n        super().setup(NITERS, nchains, cache, predict)",
         "min_run_count": 2,
-        "name": "speed.GbartGeneric.time_gbart",
+        "name": "speed.BartGeneric.time_bart",
         "number": 1,
         "param_names": [
             "nchains",
@@ -132,13 +69,36 @@
         "timeout": 120.0,
         "type": "time",
         "unit": "seconds",
-        "version": "93d87f4e0aa7f3f5798a2282faa787cf640697f30d3e9bdf75eafebf86d722e9",
+        "version": "7493abca784985b5a2bc18a18220f7a6559ea7fc625743a5be0ad25da8952056",
         "warmup_time": 0.0
     },
-    "speed.GbartIters.time_gbart": {
-        "code": "class BaseGbart:\n    def time_gbart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x.T if X_N_BY_P else self.test.x)\n                block_until_ready(ypred)\n            else:\n                bart = gbart(**self.kw)\n                block_bart(bart)\n\n    def setup(\n        self,\n        niters: int = NITERS,\n        nchains: int = 1,\n        cache: Cache = 'warm',\n        predict: bool = False,\n        kwargs: Mapping[str, Any] = MappingProxyType({}),\n    ) -> None:\n        \"\"\"Prepare the arguments and run once to warm-up.\"\"\"\n        # check support for multiple chains\n        sig = signature(gbart)\n        support_multichain = 'mc_cores' in sig.parameters\n        if nchains != 1 and not support_multichain:\n            # WORKAROUND(bartz<0.8.0): mc_gbart (with mc_cores) was added in 0.8.0\n            msg = 'multi-chain not supported'\n            raise NotImplementedError(msg)\n    \n        # random seed\n        keys = split(random.key(2025_06_24_14_55))\n    \n        # generate simulated data\n        dgp = gen_data(\n            keys.pop(),\n            n=2 * N,\n            p=P,\n            k=1,\n            q=2,\n            lambda_=0,\n            sigma2_lin=0.4,\n            sigma2_quad=0.4,\n            sigma2_eps=0.2,\n        )\n        train, test = dgp.split()\n        block_until_ready((train, test))\n    \n        # arguments\n        self.kw: dict = dict(\n            x_train=train.x.T if X_N_BY_P else train.x,\n            y_train=train.y.squeeze(0),\n            ntree=NTREE,\n            nskip=niters // 2,\n            ndpost=(niters - niters // 2) * nchains,\n            seed=keys.pop(),\n        )\n        if support_multichain:\n            self.kw.update(mc_cores=nchains)\n        self.kw.update(kwargs)\n        block_until_ready(self.kw)\n    \n        # save information used to run predictions\n        self.predict = predict\n        if predict:\n            self.test = test\n            self.bart = gbart(**self.kw)\n            block_bart(self.bart)\n    \n        # decide how much to cold-start\n        match cache:\n            case 'cold':\n                clear_caches()\n            case 'warm':\n                self.time_gbart()\n            case _:\n                raise KeyError(cache)",
+    "speed.BartInit.time_init": {
+        "code": "class BartInit:\n    def time_init(self, *_: Any) -> None:\n        \"\"\"Time instantiating `Bart`.\"\"\"\n        with redirect_stdout(StringIO()):\n            bart = Bart(**self.kw)\n        block_until_ready(bart)\n\n    def setup(self, regime: Regime) -> None:\n        \"\"\"Generate the data and run once to warm-up.\"\"\"\n        p, n = self.shapes[regime]\n        keys = split(random.key(2026_10_27_17_42), 3)\n        self.kw: dict = dict(\n            x_train=random.normal(keys.pop(), (p, n)),\n            y_train=random.normal(keys.pop(), (n,)),\n            num_trees=NTREE,\n            n_save=0,\n            n_burn=0,\n            num_chains=None,\n            seed=keys.pop(),\n        )\n        block_until_ready(self.kw)\n        self.time_init()",
         "min_run_count": 2,
-        "name": "speed.GbartIters.time_gbart",
+        "name": "speed.BartInit.time_init",
+        "number": 1,
+        "param_names": [
+            "regime"
+        ],
+        "params": [
+            [
+                "'large_n'",
+                "'large_p'"
+            ]
+        ],
+        "repeat": 0,
+        "rounds": 2,
+        "sample_time": 0.01,
+        "timeout": 120.0,
+        "type": "time",
+        "unit": "seconds",
+        "version": "8d8d883848f6b3ae13c3997e7d8a07485c711ea6bbe78203ab84eb140a4ef6c8",
+        "warmup_time": 0.0
+    },
+    "speed.BartIters.time_bart": {
+        "code": "class BaseBart:\n    def time_bart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x, kind='mean_samples')\n                block_until_ready(ypred)\n            else:\n                bart = Bart(**self.kw)\n                block_until_ready(bart)\n\n    def setup(\n        self,\n        niters: int = NITERS,\n        nchains: int = 1,\n        cache: Cache = 'warm',\n        predict: bool = False,\n        kwargs: Mapping[str, Any] = MappingProxyType({}),\n    ) -> None:\n        \"\"\"Prepare the arguments and run once to warm-up.\"\"\"\n        if nchains != 1 and 'num_chains' not in signature(init).parameters:\n            # WORKAROUND(bartz<0.8.0): no built-in multichain support\n            msg = 'multichain not supported'\n            raise NotImplementedError(msg)\n    \n        # random seed\n        keys = split(random.key(2025_06_24_14_55))\n    \n        # generate simulated data\n        dgp = gen_data(\n            keys.pop(),\n            n=2 * N,\n            p=P,\n            k=1,\n            q=2,\n            lambda_=0,\n            sigma2_lin=0.4,\n            sigma2_quad=0.4,\n            sigma2_eps=0.2,\n        )\n        train, test = dgp.split()\n        block_until_ready((train, test))\n    \n        # arguments\n        self.kw: dict = dict(\n            x_train=train.x,\n            y_train=train.y.squeeze(0),\n            num_trees=NTREE,\n            n_burn=niters // 2,\n            n_save=niters - niters // 2,\n            num_chains=None if nchains == 1 else nchains,\n            seed=keys.pop(),\n            **kwargs,\n        )\n        block_until_ready(self.kw)\n    \n        # save information used to run predictions\n        self.predict = predict\n        if predict:\n            self.test = test\n            self.bart = Bart(**self.kw)\n            block_until_ready(self.bart)\n    \n        # decide how much to cold-start\n        match cache:\n            case 'cold':\n                clear_caches()\n            case 'warm':\n                self.time_bart()\n            case _:\n                raise KeyError(cache)",
+        "min_run_count": 2,
+        "name": "speed.BartIters.time_bart",
         "number": 1,
         "param_names": [
             "niters"
@@ -156,11 +116,51 @@
         "timeout": 120.0,
         "type": "time",
         "unit": "seconds",
-        "version": "19ef77f55623149471875a8d2d5066ed48c6844169d9736835aa056f75679782",
+        "version": "be2efd91b708fb1c0b9c9f374ab7373bfb6a9d34863c860b679634d31b278dc2",
+        "warmup_time": 0.0
+    },
+    "speed.BaseBart.time_bart": {
+        "code": "class BaseBart:\n    def time_bart(self, *_: Any) -> None:\n        \"\"\"Time instantiating the class.\"\"\"\n        with redirect_stdout(StringIO()):\n            if self.predict:\n                ypred = self.bart.predict(self.test.x, kind='mean_samples')\n                block_until_ready(ypred)\n            else:\n                bart = Bart(**self.kw)\n                block_until_ready(bart)\n\n    def setup(\n        self,\n        niters: int = NITERS,\n        nchains: int = 1,\n        cache: Cache = 'warm',\n        predict: bool = False,\n        kwargs: Mapping[str, Any] = MappingProxyType({}),\n    ) -> None:\n        \"\"\"Prepare the arguments and run once to warm-up.\"\"\"\n        if nchains != 1 and 'num_chains' not in signature(init).parameters:\n            # WORKAROUND(bartz<0.8.0): no built-in multichain support\n            msg = 'multichain not supported'\n            raise NotImplementedError(msg)\n    \n        # random seed\n        keys = split(random.key(2025_06_24_14_55))\n    \n        # generate simulated data\n        dgp = gen_data(\n            keys.pop(),\n            n=2 * N,\n            p=P,\n            k=1,\n            q=2,\n            lambda_=0,\n            sigma2_lin=0.4,\n            sigma2_quad=0.4,\n            sigma2_eps=0.2,\n        )\n        train, test = dgp.split()\n        block_until_ready((train, test))\n    \n        # arguments\n        self.kw: dict = dict(\n            x_train=train.x,\n            y_train=train.y.squeeze(0),\n            num_trees=NTREE,\n            n_burn=niters // 2,\n            n_save=niters - niters // 2,\n            num_chains=None if nchains == 1 else nchains,\n            seed=keys.pop(),\n            **kwargs,\n        )\n        block_until_ready(self.kw)\n    \n        # save information used to run predictions\n        self.predict = predict\n        if predict:\n            self.test = test\n            self.bart = Bart(**self.kw)\n            block_until_ready(self.bart)\n    \n        # decide how much to cold-start\n        match cache:\n            case 'cold':\n                clear_caches()\n            case 'warm':\n                self.time_bart()\n            case _:\n                raise KeyError(cache)",
+        "min_run_count": 2,
+        "name": "speed.BaseBart.time_bart",
+        "number": 1,
+        "param_names": [
+            "niters"
+        ],
+        "params": [
+            []
+        ],
+        "repeat": 0,
+        "rounds": 2,
+        "sample_time": 0.01,
+        "timeout": 120.0,
+        "type": "time",
+        "unit": "seconds",
+        "version": "be2efd91b708fb1c0b9c9f374ab7373bfb6a9d34863c860b679634d31b278dc2",
+        "warmup_time": 0.0
+    },
+    "speed.BaseRunMcmc.time_run_mcmc": {
+        "code": "class BaseRunMcmc:\n    def time_run_mcmc(self, *_: Any) -> None:\n        \"\"\"Time running or compiling the function.\"\"\"\n        # capture stderr to suppress equinox's noisy traceback when the\n        # kill-canary error is raised as expected\n        captured = StringIO()\n        try:\n            with redirect_stderr(captured):\n                self.task()\n        except JaxRuntimeError as e:\n            is_expected = self.kill_canary in str(e)\n            if not is_expected:\n                sys.stderr.write(captured.getvalue())\n                raise\n        else:\n            sys.stderr.write(captured.getvalue())\n            if self.kill_niters is not None:\n                msg = 'expected JaxRuntimeError with canary not raised'\n                raise RuntimeError(msg)\n\n    def setup(\n        self,\n        kill_niters: int | None = None,\n        mode: Mode = 'run',\n        cache: Cache = 'warm',\n        kwargs: Mapping[str, Any] = MappingProxyType({}),\n        n: int = N,\n    ) -> None:\n        \"\"\"Prepare the arguments, compile the function, and run to warm-up.\"\"\"\n        kw: dict = dict(\n            key=random.key(2025_04_25_15_57),\n            bart=simple_init(P, n, NTREE),\n            n_save=NITERS,\n            n_burn=0,\n            n_skip=1,\n            callback=KillCallback(self.kill_canary, kill_niters),\n        )\n        kw.update(kwargs)\n    \n        # WORKAROUND(bartz<0.7.0): v0.6.0 used `inner_callback` instead of `callback`\n        params = signature(run_mcmc).parameters\n        if 'callback' not in params:\n            kw['inner_callback'] = kw.pop('callback')\n    \n        # WORKAROUND(bartz<0.11.0): `run_mcmc`'s `bart` argument was renamed `state`\n        state_arg = 'bart' if 'bart' in params else 'state'\n        if state_arg != 'bart':\n            kw[state_arg] = kw.pop('bart')\n    \n        # catch bug and skip if found\n        detect_zero_division_error_bug(kw)\n    \n        # prepare task to run in benchmark\n        match mode:\n            case 'compile':\n                static_argnames = ('n_save', 'n_skip', 'n_burn')\n                if 'callback' in params:\n                    static_argnames += ('callback',)\n                else:\n                    static_argnames += ('inner_callback',)\n                f = jit(run_mcmc, static_argnames=static_argnames)\n    \n                def task() -> None:\n                    f.clear_cache()\n                    f.lower(**kw).compile()\n            case 'run':\n    \n                def task() -> None:\n                    block_until_ready(run_mcmc(**kw))\n            case _:\n                raise KeyError(mode)\n        self.task = task\n        self.kill_niters = kill_niters\n    \n        # decide how much to cold-start\n        match cache:\n            case 'cold':\n                clear_caches()\n            case 'warm':\n                # prepare copies of the args because of buffer donation\n                key = jnp.copy(kw['key'])\n                bart = tree.map(jnp.copy, kw[state_arg])\n                self.time_run_mcmc()\n                # put copies in place of donated buffers\n                kw.update({'key': key, state_arg: bart})\n            case _:\n                raise KeyError(cache)",
+        "min_run_count": 2,
+        "name": "speed.BaseRunMcmc.time_run_mcmc",
+        "number": 1,
+        "param_names": [
+            "kill_niters"
+        ],
+        "params": [
+            []
+        ],
+        "repeat": 0,
+        "rounds": 2,
+        "sample_time": 0.01,
+        "timeout": 120.0,
+        "type": "time",
+        "unit": "seconds",
+        "version": "dabca34c3a42457ad5f6a5952c0f061f08e24e3d9c093abb4c2095116304bb46",
         "warmup_time": 0.0
     },
     "speed.RunMcmc.time_run_mcmc": {
-        "code": "class BaseRunMcmc:\n    def time_run_mcmc(self, *_: Any) -> None:\n        \"\"\"Time running or compiling the function.\"\"\"\n        # capture stderr to suppress equinox's noisy traceback when the\n        # kill-canary error is raised as expected\n        captured = StringIO()\n        try:\n            with redirect_stderr(captured):\n                self.task()\n        except JaxRuntimeError as e:\n            is_expected = self.kill_canary in str(e)\n            if not is_expected:\n                sys.stderr.write(captured.getvalue())\n                raise\n        else:\n            sys.stderr.write(captured.getvalue())\n            if self.kill_niters is not None:\n                msg = 'expected JaxRuntimeError with canary not raised'\n                raise RuntimeError(msg)\n\nclass RunMcmc:\n    def setup(self, mode: Mode, niters: int) -> None:  # ty:ignore[invalid-method-override]\n        \"\"\"Prepare the arguments, compile the function, and run to warm-up.\"\"\"\n        cache: Cache = 'cold' if mode == 'compile' else 'warm'\n        super().setup(\n            None, mode, cache, dict(n_save=niters // 2, n_burn=(niters - niters // 2))\n        )",
+        "code": "class BaseRunMcmc:\n    def time_run_mcmc(self, *_: Any) -> None:\n        \"\"\"Time running or compiling the function.\"\"\"\n        # capture stderr to suppress equinox's noisy traceback when the\n        # kill-canary error is raised as expected\n        captured = StringIO()\n        try:\n            with redirect_stderr(captured):\n                self.task()\n        except JaxRuntimeError as e:\n            is_expected = self.kill_canary in str(e)\n            if not is_expected:\n                sys.stderr.write(captured.getvalue())\n                raise\n        else:\n            sys.stderr.write(captured.getvalue())\n            if self.kill_niters is not None:\n                msg = 'expected JaxRuntimeError with canary not raised'\n                raise RuntimeError(msg)\n\nclass RunMcmc:\n    def setup(self, mode: Mode, niters: int) -> None:  # ty:ignore[incompatible-method-override]\n        \"\"\"Prepare the arguments, compile the function, and run to warm-up.\"\"\"\n        cache: Cache = 'cold' if mode == 'compile' else 'warm'\n        super().setup(\n            None, mode, cache, dict(n_save=niters // 2, n_burn=(niters - niters // 2))\n        )",
         "min_run_count": 2,
         "name": "speed.RunMcmc.time_run_mcmc",
         "number": 1,
@@ -184,11 +184,11 @@
         "timeout": 120.0,
         "type": "time",
         "unit": "seconds",
-        "version": "bda3938283f13a9ec1d1d1b1da74aba7bcae3fb7bc23856b0ebc3c8b4311dfd9",
+        "version": "334d1c3b662134d3086a86c756d155255b9af8695549974adb8e4a0d44d6b794",
         "warmup_time": 0.0
     },
     "speed.RunMcmcVsTraceLength.time_run_mcmc": {
-        "code": "class BaseRunMcmc:\n    def time_run_mcmc(self, *_: Any) -> None:\n        \"\"\"Time running or compiling the function.\"\"\"\n        # capture stderr to suppress equinox's noisy traceback when the\n        # kill-canary error is raised as expected\n        captured = StringIO()\n        try:\n            with redirect_stderr(captured):\n                self.task()\n        except JaxRuntimeError as e:\n            is_expected = self.kill_canary in str(e)\n            if not is_expected:\n                sys.stderr.write(captured.getvalue())\n                raise\n        else:\n            sys.stderr.write(captured.getvalue())\n            if self.kill_niters is not None:\n                msg = 'expected JaxRuntimeError with canary not raised'\n                raise RuntimeError(msg)\n\nclass RunMcmcVsTraceLength:\n    def setup(self, n_save: int) -> None:  # ty:ignore[invalid-method-override]\n        \"\"\"Set up to kill after a certain number of iterations.\"\"\"\n        kill_niters = min(self.params[0])\n        super().setup(kill_niters, kwargs=dict(n_save=n_save), n=0)",
+        "code": "class BaseRunMcmc:\n    def time_run_mcmc(self, *_: Any) -> None:\n        \"\"\"Time running or compiling the function.\"\"\"\n        # capture stderr to suppress equinox's noisy traceback when the\n        # kill-canary error is raised as expected\n        captured = StringIO()\n        try:\n            with redirect_stderr(captured):\n                self.task()\n        except JaxRuntimeError as e:\n            is_expected = self.kill_canary in str(e)\n            if not is_expected:\n                sys.stderr.write(captured.getvalue())\n                raise\n        else:\n            sys.stderr.write(captured.getvalue())\n            if self.kill_niters is not None:\n                msg = 'expected JaxRuntimeError with canary not raised'\n                raise RuntimeError(msg)\n\nclass RunMcmcVsTraceLength:\n    def setup(self, n_save: int) -> None:  # ty:ignore[incompatible-method-override]\n        \"\"\"Set up to kill after a certain number of iterations.\"\"\"\n        kill_niters = min(self.params[0])\n        super().setup(kill_niters, kwargs=dict(n_save=n_save), n=0)",
         "min_run_count": 2,
         "name": "speed.RunMcmcVsTraceLength.time_run_mcmc",
         "number": 1,
@@ -208,11 +208,11 @@
         "timeout": 120.0,
         "type": "time",
         "unit": "seconds",
-        "version": "8c51a5fb184dfcd3742f8bd7cd7d677fa16c55a767258cceefb64c6e53b66cda",
+        "version": "d9f0df4582d7ff2776eb4ed66dd3f5c4814a8160c7bea5d2cee7f4f9125f4a24",
         "warmup_time": 0.0
     },
     "speed.StepGeneric.time_step": {
-        "code": "class StepGeneric:\n    def time_step(self, *_: Any) -> None:\n        \"\"\"Time compiling `step` or running it.\"\"\"\n        match self.mode:\n            case 'compile':\n                self.jitted_func.clear_cache()\n                self.jitted_func.lower(*self.args).compile()  # ty:ignore[invalid-argument-type]\n            case 'run':\n                self.run_step()\n            case _:\n                raise KeyError(self.mode)\n\nclass StepBase:\n    def setup(self, mode: Mode, kind: Kind, chains: int | None, **kwargs: Any) -> None:\n        \"\"\"Create an initial MCMC state and random seed, compile & warm-up.\"\"\"\n        key = random.key(2025_06_24_12_07)\n    \n        kw: dict = dict(p=P, n=N, num_trees=NTREE, kind=kind, num_chains=chains)\n        kw.update(kwargs)\n        state = self.make_state(**kw)\n    \n        # WORKAROUND(bartz<0.6.0): init aliased `resid` to `y` (same buffer),\n        # which can not be donated twice when the whole state is donated below.\n        state = dealias_for_donation(state)\n    \n        # WORKAROUND(bartz<0.9.0): from 0.9.0, `step` is itself jitted with\n        # state donation and handles variable selection internally, so it can\n        # be benchmarked directly, exercising its own compilation setup. Wrap\n        # older versions to emulate that setup: jit with state donation, plus\n        # the separate sparse step or config adjustment where needed.\n        step_handles_sparse = 'sparse_on_at' in signature(init).parameters\n        step_is_jitted = all(hasattr(step, attr) for attr in ('clear_cache', 'lower'))\n        if step_handles_sparse and step_is_jitted:\n            if kind == 'sparse':\n                # turn variable selection on from the first iteration; int32 to\n                # match the dtype set by init in the lowered signature\n                config = replace(state.config, sparse_on_at=jnp.int32(0))\n                state = replace(state, config=config)\n            self.args = (key, state)\n            self.jitted_func = step\n        else:\n            keys = list(random.split(key))\n            self.args = (keys, state)\n    \n            # WORKAROUND(bartz<0.5.0): v0.4.1 step had signature (bart, key);\n            # v0.5.0+ uses (key, bart). Dispatch positionally on first param\n            # name, since the decorator-wrapped step on modern bartz does not\n            # accept `bart` as a keyword argument.\n            step_bart_first = next(iter(signature(step).parameters)) == 'bart'\n    \n            def func(keys: list[Key[Array, '']], bart: State) -> State:\n                # WORKAROUND(bartz<0.8.0): pre-0.8.0 sparse step is done by a\n                # separate `mcmcstep.step_sparse` call; from 0.8.0 it's inside\n                # `step` via `bart.config.sparse_on_at`.\n                sparse_inside_step = not hasattr(mcmcloop, 'sparse_callback')\n                if kind == 'sparse' and sparse_inside_step:\n                    bart = replace(bart, config=replace(bart.config, sparse_on_at=0))\n                if step_bart_first:\n                    bart = step(bart, keys.pop())  # ty: ignore[invalid-argument-type]\n                else:\n                    bart = step(keys.pop(), bart)\n                if kind == 'sparse' and not sparse_inside_step:\n                    bart = mcmcstep.step_sparse(keys.pop(), bart)  # ty:ignore[unresolved-attribute]\n                return bart\n    \n            self.jitted_func = jit(func, donate_argnums=(1,))\n    \n        # the two dispatch branches produce different (jitted_func, args)\n        # signatures, which ty can not match up across attributes\n        lowered = self.jitted_func.lower(*self.args)  # ty:ignore[invalid-argument-type]\n        self.compiled_func = lowered.compile(dict(self.compiler_options))\n        if mode == 'run':\n            self.run_step()\n        self.mode = mode",
+        "code": "class StepGeneric:\n    def time_step(self, *_: Any) -> None:\n        \"\"\"Time compiling `step` or running it.\"\"\"\n        match self.mode:\n            case 'compile':\n                self.jitted_func.clear_cache()\n                self.jitted_func.lower(*self.args).compile()  # ty:ignore[invalid-argument-type]\n            case 'run':\n                self.run_step()\n            case _:\n                raise KeyError(self.mode)\n\nclass StepBase:\n    def setup(self, mode: Mode, kind: Kind, chains: int | None, **kwargs: Any) -> None:\n        \"\"\"Create an initial MCMC state and random seed, compile & warm-up.\"\"\"\n        key = random.key(2025_06_24_12_07)\n    \n        kw: dict = dict(p=P, n=N, num_trees=NTREE, kind=kind, num_chains=chains)\n        kw.update(kwargs)\n        state = self.make_state(**kw)\n    \n        # WORKAROUND(bartz<0.6.0): init aliased `resid` to `y` (same buffer),\n        # which can not be donated twice when the whole state is donated below.\n        state = dealias_for_donation(state)\n    \n        # WORKAROUND(bartz<0.9.0): from 0.9.0, `step` is itself jitted with\n        # state donation and handles variable selection internally, so it can\n        # be benchmarked directly, exercising its own compilation setup. Wrap\n        # older versions to emulate that setup: jit with state donation, plus\n        # the separate sparse step or config adjustment where needed.\n        step_handles_sparse = 'sparse_on_at' in signature(init).parameters\n        step_is_jitted = all(hasattr(step, attr) for attr in ('clear_cache', 'lower'))\n        if step_handles_sparse and step_is_jitted:\n            if kind == 'sparse':\n                # turn variable selection on from the first iteration; int32 to\n                # match the dtype set by init in the lowered signature\n                config = replace(state.config, sparse_on_at=jnp.int32(0))\n                state = replace(state, config=config)\n            self.args = (key, state)\n            self.jitted_func = step\n        else:\n            keys = list(random.split(key))\n            self.args = (keys, state)\n    \n            def func(keys: list[Key[Array, '']], bart: State) -> State:\n                # WORKAROUND(bartz<0.8.0): pre-0.8.0 sparse step is done by a\n                # separate `mcmcstep.step_sparse` call; from 0.8.0 it's inside\n                # `step` via `bart.config.sparse_on_at`.\n                sparse_inside_step = not hasattr(mcmcloop, 'sparse_callback')\n                if kind == 'sparse' and sparse_inside_step:\n                    bart = replace(bart, config=replace(bart.config, sparse_on_at=0))\n                bart = step(keys.pop(), bart)\n                if kind == 'sparse' and not sparse_inside_step:\n                    bart = mcmcstep.step_sparse(keys.pop(), bart)  # ty:ignore[missing-attribute]\n                return bart\n    \n            self.jitted_func = jit(func, donate_argnums=(1,))\n    \n        # the two dispatch branches produce different (jitted_func, args)\n        # signatures, which ty can not match up across attributes\n        lowered = self.jitted_func.lower(*self.args)  # ty:ignore[invalid-argument-type]\n        self.compiled_func = lowered.compile(dict(self.compiler_options))\n        if mode == 'run':\n            self.run_step()\n        self.mode = mode",
         "min_run_count": 2,
         "name": "speed.StepGeneric.time_step",
         "number": 0,
@@ -231,7 +231,8 @@
                 "'binary'",
                 "'weights'",
                 "'sparse'",
-                "'multivariate'"
+                "'multivariate'",
+                "'variable_trees'"
             ],
             [
                 "None",
@@ -244,16 +245,15 @@
         "timeout": 120.0,
         "type": "time",
         "unit": "seconds",
-        "version": "5f221c045063ab44f60ddd1f8432748fd5c98c606fa52c4ec03b49ac775094a5",
+        "version": "87e448a0963f3e22cb851736cf476299fc40107dde7687374ec0b7f66bf03e5c",
         "warmup_time": -1
     },
-    "speed.StepMemory.track_memory": {
-        "code": "class StepMemory:\n    def track_memory(self, *_: Any) -> int:\n        \"\"\"Report the selected standardized memory statistic of `step`.\"\"\"\n        return self.memory[self.stat]\n\n    def setup(  # ty:ignore[invalid-method-override]\n        self, kind: Kind, chains: int | None, stat: MemStat, **kwargs: Any\n    ) -> None:\n        \"\"\"Compile `step` at large scale and extract its memory analysis.\"\"\"\n        # n=16Mi, num_trees=p=1Ki, abstract eval so may exceed device memory\n        super().setup(\n            'compile', kind, chains, n=16 * 2**20, num_trees=1024, p=1024, **kwargs\n        )\n        analysis = self.compiled_func.memory_analysis()\n        if analysis is None:\n            # the active backend does not expose a memory analysis\n            msg = 'memory analysis not available'\n            raise NotImplementedError(msg)\n        self.memory = standardize_memory_analysis(analysis)\n        self.stat = stat",
-        "name": "speed.StepMemory.track_memory",
+    "speed.StepMemory.track_peak": {
+        "code": "class StepMemory:\n    def track_peak(self, *_: Any) -> float:\n        \"\"\"Report the peak memory of `step` over the size of the state.\"\"\"\n        return self.peak_ratio\n\n    def setup(  # ty:ignore[incompatible-method-override]\n        self, kind: Kind, chains: int | None, **kwargs: Any\n    ) -> None:\n        \"\"\"Compile `step` and compare its memory analysis with the state.\"\"\"\n        m = 2**15\n        super().setup('compile', kind, chains, n=m, num_trees=m, p=m, **kwargs)\n        analysis = self.compiled_func.memory_analysis()\n        if analysis is None:\n            # the active backend does not expose a memory analysis\n            msg = 'memory analysis not available'\n            raise NotImplementedError(msg)\n        memory = standardize_memory_analysis(analysis)\n    \n        # the outputs reuse the donated arguments; xla adds a few bytes per\n        # buffer\n        expected = device_nbytes(self.compiled_func, self.args)\n        assert math.isclose(memory['state'], expected, rel_tol=1e-6), (\n            f'the persistent buffers of step take {memory[\"state\"]} bytes per '\n            f'device, its arguments {expected}'\n        )\n        self.peak_ratio = memory['peak'] / nbytes(self.args)",
+        "name": "speed.StepMemory.track_peak",
         "param_names": [
             "kind",
-            "chains",
-            "stat"
+            "chains"
         ],
         "params": [
             [
@@ -261,29 +261,25 @@
                 "'binary'",
                 "'weights'",
                 "'sparse'",
-                "'multivariate'"
+                "'multivariate'",
+                "'variable_trees'"
             ],
             [
                 "None",
                 "2"
-            ],
-            [
-                "'state'",
-                "'peak'"
             ]
         ],
         "timeout": 120.0,
         "type": "track",
-        "unit": "bytes",
-        "version": "82f68a2c18e4e217dd071c5b092f3ec5513c5aa93c1ccbab3422dc10e4c9f7bb"
+        "unit": "peak / state",
+        "version": "9035682b92a663aeada2eafe72f4e5fc9b823f7fab9b84023d2b309c1ecc18c6"
     },
-    "speed.StepMemorySharded.track_memory": {
-        "code": "class StepMemory:\n    def track_memory(self, *_: Any) -> int:\n        \"\"\"Report the selected standardized memory statistic of `step`.\"\"\"\n        return self.memory[self.stat]\n\nclass StepMemorySharded:\n    def setup(  # ty:ignore[invalid-method-override]\n        self, data_shards: Shards, chain_shards: Shards, stat: MemStat\n    ) -> None:\n        \"\"\"Compile `step` on a sharded state and extract its memory analysis.\"\"\"\n        mesh = {}\n        if chain_shards is not None:\n            mesh['chains'] = chain_shards\n        if data_shards is not None:\n            mesh['data'] = data_shards\n    \n        num_devices = math.prod(mesh.values())\n        if get_device_count() < num_devices:\n            msg = (\n                f'{num_devices} devices needed to shard, {get_device_count()} available'\n            )\n            raise NotImplementedError(msg)\n    \n        chains = None if chain_shards is None else 2\n        super().setup('plain', chains, stat, mesh=mesh or None)\n        self.memory = {k: v * num_devices for k, v in self.memory.items()}",
-        "name": "speed.StepMemorySharded.track_memory",
+    "speed.StepMemorySharded.track_peak": {
+        "code": "class StepMemory:\n    def track_peak(self, *_: Any) -> float:\n        \"\"\"Report the peak memory of `step` over the size of the state.\"\"\"\n        return self.peak_ratio\n\nclass StepMemorySharded:\n    def setup(  # ty:ignore[incompatible-method-override]\n        self, data_shards: Shards, chain_shards: Shards\n    ) -> None:\n        \"\"\"Compile `step` on a sharded state and compare its memory with the state.\"\"\"\n        mesh = {}\n        if chain_shards is not None:\n            mesh['chains'] = chain_shards\n        if data_shards is not None:\n            mesh['data'] = data_shards\n    \n        num_devices = math.prod(mesh.values())\n        if get_device_count() < num_devices:\n            msg = (\n                f'{num_devices} devices needed to shard, {get_device_count()} available'\n            )\n            raise NotImplementedError(msg)\n    \n        chains = None if chain_shards is None else 2\n        super().setup('plain', chains, mesh=mesh or None)\n        self.peak_ratio *= num_devices",
+        "name": "speed.StepMemorySharded.track_peak",
         "param_names": [
             "data_shards",
-            "chain_shards",
-            "stat"
+            "chain_shards"
         ],
         "params": [
             [
@@ -295,19 +291,15 @@
                 "None",
                 "1",
                 "2"
-            ],
-            [
-                "'state'",
-                "'peak'"
             ]
         ],
         "timeout": 120.0,
         "type": "track",
-        "unit": "bytes",
-        "version": "8dbd6aa2156ab534a4a71edb200146e29ac29c750ead93172ae522976891e100"
+        "unit": "peak / state",
+        "version": "dca537a0251b1c3371a70d6b6b612b04b472f08195ed600e7c569b6b0391706b"
     },
     "speed.StepSharded.time_step": {
-        "code": "class StepGeneric:\n    def time_step(self, *_: Any) -> None:\n        \"\"\"Time compiling `step` or running it.\"\"\"\n        match self.mode:\n            case 'compile':\n                self.jitted_func.clear_cache()\n                self.jitted_func.lower(*self.args).compile()  # ty:ignore[invalid-argument-type]\n            case 'run':\n                self.run_step()\n            case _:\n                raise KeyError(self.mode)\n\nclass StepSharded:\n    def setup(self, sharded: bool) -> None:  # ty:ignore[invalid-method-override]\n        \"\"\"Set up with settings that make the effect of sharding salient.\"\"\"\n        sig = signature(init)\n        if 'mesh' not in sig.parameters:\n            msg = 'data sharding not supported'\n            raise NotImplementedError(msg)\n    \n        if get_device_count() < 2:\n            msg = 'Only one device, can not shard'\n            raise NotImplementedError(msg)\n    \n        super().setup(\n            'run',\n            'plain',\n            None,\n            p=1,\n            n=2000_000,\n            num_trees=1,\n            mesh=dict(data=2) if sharded else None,\n        )",
+        "code": "class StepGeneric:\n    def time_step(self, *_: Any) -> None:\n        \"\"\"Time compiling `step` or running it.\"\"\"\n        match self.mode:\n            case 'compile':\n                self.jitted_func.clear_cache()\n                self.jitted_func.lower(*self.args).compile()  # ty:ignore[invalid-argument-type]\n            case 'run':\n                self.run_step()\n            case _:\n                raise KeyError(self.mode)\n\nclass StepSharded:\n    def setup(self, sharded: bool) -> None:  # ty:ignore[incompatible-method-override]\n        \"\"\"Set up with settings that make the effect of sharding salient.\"\"\"\n        sig = signature(init)\n        if 'mesh' not in sig.parameters:\n            msg = 'data sharding not supported'\n            raise NotImplementedError(msg)\n    \n        if get_device_count() < 2:\n            msg = 'Only one device, can not shard'\n            raise NotImplementedError(msg)\n    \n        super().setup(\n            'run',\n            'plain',\n            None,\n            p=1,\n            n=2000_000,\n            num_trees=1,\n            mesh=dict(data=2) if sharded else None,\n        )",
         "min_run_count": 2,
         "name": "speed.StepSharded.time_step",
         "number": 0,
@@ -326,7 +318,32 @@
         "timeout": 120.0,
         "type": "time",
         "unit": "seconds",
-        "version": "fbc46dd689c65c93c2b7e4a9b7d3ff9d470a6561c893c8a0466007ab37facbc9",
+        "version": "7ce2e99ee6703fd7724b23eb7656a71bfd95bd9687d4bc49be2ea81d4d6a72a6",
+        "warmup_time": -1
+    },
+    "speed.StepUsedTrees.time_step": {
+        "code": "class StepGeneric:\n    def time_step(self, *_: Any) -> None:\n        \"\"\"Time compiling `step` or running it.\"\"\"\n        match self.mode:\n            case 'compile':\n                self.jitted_func.clear_cache()\n                self.jitted_func.lower(*self.args).compile()  # ty:ignore[invalid-argument-type]\n            case 'run':\n                self.run_step()\n            case _:\n                raise KeyError(self.mode)\n\nclass StepUsedTrees:\n    def setup(self, used_trees: int | None) -> None:  # ty:ignore[incompatible-method-override]\n        \"\"\"Set up with enough datapoints that `step` updates the trees in blocks.\"\"\"\n        kw: dict = dict(p=10, n=2**20, num_trees=self.num_trees)\n        if used_trees is None:\n            super().setup('run', 'plain', None, **kw)\n        else:\n            super().setup('run', 'variable_trees', None, used_trees=used_trees, **kw)",
+        "min_run_count": 2,
+        "name": "speed.StepUsedTrees.time_step",
+        "number": 0,
+        "param_names": [
+            "used_trees"
+        ],
+        "params": [
+            [
+                "None",
+                "128",
+                "16",
+                "4"
+            ]
+        ],
+        "repeat": 0,
+        "rounds": 2,
+        "sample_time": 0.01,
+        "timeout": 120.0,
+        "type": "time",
+        "unit": "seconds",
+        "version": "b682ce0f1f24a27d402b94af7f0022c5a5c0930b832c49b6cfa39c188db2c6b9",
         "warmup_time": -1
     },
     "version": 2

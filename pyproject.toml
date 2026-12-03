@@ -38,7 +38,7 @@ dependencies = [
     "equinox>=0.13.2",
     "jax>=0.8.1",
     "jaxtyping>=0.3.3",
-    "narwhals>=2.12.0",
+    "narwhals>=2.13.0",
     "numpy>=2.3.5",
     "scipy>=1.16.3",
     "tqdm>=4.67.1",
@@ -174,7 +174,7 @@ cache-keys = [
 # `make update-python-deps` pins it to an absolute UTC instant (see
 # config/update_cooldown.py) so the release lock and the uv-lock hook
 # resolve the same cutoff and don't churn uv.lock; don't edit the value by hand.
-exclude-newer = '2026-11-24T00:00:00Z'
+exclude-newer = '2026-11-26T00:00:00Z'
 
 # stochtree<=0.4.5 and pyyaml<=6.0.3 have no Python 3.15 wheels: override a
 # user-level `no-build = true` so they can be built from source

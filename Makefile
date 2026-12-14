@@ -226,6 +226,12 @@ tests-gpu-old:
 	nvidia-smi
 	$(TESTS_GPU_VARS) $(UV_RUN_OLD) $(TESTS_GPU_COMMAND) $(ARGS)
 
+# Run tests-gpu on a cloud GPU with Modal, by default a T4, else GPU=<type>.
+# One-time setup: `uvx modal setup`. GROUP and ARGS are forwarded.
+.PHONY: tests-modal
+tests-modal:
+	uvx modal run config/modal_tests.py --group="$$GROUP" --args="$$ARGS" $(if $(GPU),--gpu=$(GPU))
+
 
 ################# DOCS #################
 

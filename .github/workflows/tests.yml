@@ -119,6 +119,37 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  tests-gpu:
+    name: tests-gpu/${{ matrix.group }}
+    runs-on: ubuntu-latest
+    needs: [lint]
+    # the Modal token is a secret, which pull requests from forks don't get
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+
+    strategy:
+      matrix:
+        # The list of groups lives in `Makefile` as `GROUPS`; keep this in sync.
+        group: [iface-v15, iface-v2, iface-v3, iface-v4, iface-v6, iface-v7]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # full history with tags, so hatch-vcs can derive the version
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: ./.github/actions/setup-uv
+        with:
+          cache-suffix: -tests-gpu
+
+      - name: Run unit tests on a GPU with Modal
+        timeout-minutes: 70
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: make tests-modal GROUP=${{ matrix.group }}
+
   docs:
     runs-on: ubuntu-latest
 

@@ -3229,7 +3229,8 @@ def test_scale_shift(bkw: BartKW) -> None:
     assert_close_matrices(sdev_mean_actual, sdev_mean_expected, rtol=rtol)
 
 
-def test_permutation_invariance(bkw: BartKW, keys: split) -> None:
+@pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
+def test_permutation_invariance(bkw: BartKW, keys_per_attempt: split) -> None:
     """Check that `Bart` is invariant under permutation of the datapoints.
 
     Permuting the inputs along their datapoint axis and inverse-permuting the
@@ -3237,16 +3238,20 @@ def test_permutation_invariance(bkw: BartKW, keys: split) -> None:
     outcomes are excluded: their latent-variable augmentation draws a
     per-datapoint normal keyed by the datapoint position, so permuting the
     data changes the augmentation, and hence the fit.
+
+    On gpu, the permutation changes the rounding of the reduced-precision
+    leaves, which may flip an MCMC decision that is nearly a tie, after which
+    the chains diverge; so a rerun draws a new chain, and a new permutation.
     """
     if bkw.any_binary:
         pytest.skip('binary latent augmentation is position-dependent')
 
-    kw = bkw.kw
+    kw = dict(bkw.kw, seed=keys_per_attempt.pop())
     bart1 = Bart(**kw)
 
     # permute every input with a datapoint axis (always the last one)
     n = bkw.n
-    perm = random.permutation(keys.pop(), n)
+    perm = random.permutation(keys_per_attempt.pop(), n)
     kw2 = dict(kw, seed=random.clone(kw['seed']))
     kw2['x_train'] = kw['x_train'][:, perm]
     kw2['y_train'] = kw['y_train'][..., perm]

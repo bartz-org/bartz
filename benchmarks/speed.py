@@ -57,16 +57,8 @@ from packaging.version import Version
 
 from bartz import mcmcloop, mcmcstep
 from bartz.mcmcloop import run_mcmc
+from bartz.mcmcstep import State
 from benchmarks.latest_bartz._jaxext import get_device_count, jit, split
-
-if TYPE_CHECKING:
-    from bartz.mcmcstep import State
-else:
-    try:
-        from bartz.mcmcstep import State
-    except ImportError:
-        # WORKAROUND(bartz<0.6.0): old versions use a dictionary for the mcmc state
-        State = dict
 
 if TYPE_CHECKING:
     from bartz.mcmcstep import Wishart
@@ -152,10 +144,6 @@ else:
                 devices: Sequence[Device] | None = None,
                 seed: int | Key[Array, ''] = 0,
             ) -> None:
-                bartz_version = Version(metadata.version('bartz'))
-                if printevery is None and bartz_version < Version('0.6.0'):
-                    # WORKAROUND(bartz<0.6.0): gbart can't disable logging
-                    printevery = n_burn + n_save + 1
                 params = signature(gbart).parameters
                 kw: dict = dict(
                     ntree=num_trees,
@@ -289,9 +277,6 @@ def simple_init(  # noqa: C901, PLR0915
 
     # adapt arguments for old versions
     sig = signature(init)
-    if 'offset' not in sig.parameters:
-        # WORKAROUND(bartz<0.6.0): offset was added to init in 0.6.0
-        kw.pop('offset')
     if 'error_cov_inv' not in sig.parameters:
         # WORKAROUND(bartz<0.11.0): 0.11.0 folded error_cov_df/error_cov_scale
         # into a single error_cov_inv Wishart; older versions take them directly.
@@ -318,12 +303,8 @@ def simple_init(  # noqa: C901, PLR0915
             # array.
             kw['leaf_prior_cov_inv'] = leaf_prior_cov_inv
         if leaf_param is None:
-            # WORKAROUND(bartz<0.8.0): pre-0.8.0 used sigma_mu2 (0.6.0-0.7.0) or
-            # had no equivalent (0.4.1-0.5.0)
-            if 'sigma_mu2' in sig.parameters:
-                kw['sigma_mu2'] = 1 / kw.pop('leaf_prior_cov_inv')
-            else:
-                kw.pop('leaf_prior_cov_inv')
+            # WORKAROUND(bartz<0.8.0): pre-0.8.0 used sigma_mu2
+            kw['sigma_mu2'] = 1 / kw.pop('leaf_prior_cov_inv')
     if 'min_points_per_decision_node' not in sig.parameters:
         # WORKAROUND(bartz<0.7.0): use min_points_per_leaf instead
         kw.pop('min_points_per_decision_node')
@@ -348,19 +329,12 @@ def simple_init(  # noqa: C901, PLR0915
             kw['error_scale'] = jnp.ones(n)
 
         case 'binary':
-            sig = signature(gbart)
-            if 'type' not in sig.parameters:
-                # WORKAROUND(bartz<0.6.0): no probit-link binary regression
-                msg = 'binary not supported'
-                raise NotImplementedError(msg)
             kw['y'] = data.y > 0
             kw.pop('error_cov_inv', None)
             kw.pop('error_cov_df', None)
             kw.pop('error_cov_scale', None)
             kw.pop('sigma2_alpha', None)
             kw.pop('sigma2_beta', None)
-
-            sig = signature(init)
             if 'outcome_type' in sig.parameters:
                 # WORKAROUND(bartz<0.9.0): from 0.9.0 binary y is float and the
                 # outcome type is passed separately via outcome_type=
@@ -428,27 +402,6 @@ class AutoParamNames:
         cls.param_names = tuple(params[1:])
 
 
-def dealias_for_donation(state: State) -> State:
-    """Copy any state leaf that is the same array as an earlier leaf.
-
-    When two pytree leaves are the same array, donating the whole pytree to a
-    jitted function fails on GPU, because that buffer would be donated twice.
-    Abstract leaves (from `eval_shape`) are left untouched: they hold no buffer
-    and the function built from them is compiled but never run.
-    """
-    seen: set[int] = set()
-
-    def copy_if_shared(leaf: Shaped[Array, '...']) -> Shaped[Array, '...']:
-        if not isinstance(leaf, Array):
-            return leaf
-        if id(leaf) in seen:
-            return jnp.copy(leaf)
-        seen.add(id(leaf))
-        return leaf
-
-    return tree.map(copy_if_shared, state)
-
-
 class StepBase(AutoParamNames):
     """Shared setup for benchmarks of `mcmcstep.step`."""
 
@@ -470,10 +423,6 @@ class StepBase(AutoParamNames):
         kw: dict = dict(p=P, n=N, num_trees=NTREE, kind=kind, num_chains=chains)
         kw.update(kwargs)
         state = self.make_state(**kw)
-
-        # WORKAROUND(bartz<0.6.0): init aliased `resid` to `y` (same buffer),
-        # which can not be donated twice when the whole state is donated below.
-        state = dealias_for_donation(state)
 
         # WORKAROUND(bartz<0.9.0): from 0.9.0, `step` is itself jitted with
         # state donation and handles variable selection internally, so it can
@@ -1082,10 +1031,7 @@ class KillCallback(Callback):  # ty: ignore[unsupported-base]
         # error_cov_inv is one of the last things modified in the mcmc loop, so
         # using it as token ensures ordering; also it does not have n in the
         # dimensionality.
-        if isinstance(state, dict):
-            # WORKAROUND(bartz<0.6.0): pre-0.6.0 state was a dict keyed by 'sigma2'
-            token = state['sigma2']
-        elif hasattr(state, 'sigma2'):
+        if hasattr(state, 'sigma2'):
             # WORKAROUND(bartz<0.8.0): State.sigma2 was renamed to error_cov_inv in 0.8.0
             token = state.sigma2
         else:

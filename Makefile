@@ -230,7 +230,7 @@ tests-gpu-old:
 # One-time setup: `uvx modal setup`. GROUP and ARGS are forwarded.
 .PHONY: tests-modal
 tests-modal:
-	uv run --frozen --isolated --only-group modal modal run config/modal_tests.py --group="$$GROUP" --args="$$ARGS" $(if $(GPU),--gpu=$(GPU))
+	uv run --frozen --isolated --only-group modal python config/modal_tests.py --group="$$GROUP" --args="$$ARGS" $(if $(GPU),--gpu=$(GPU))
 
 
 ################# DOCS #################

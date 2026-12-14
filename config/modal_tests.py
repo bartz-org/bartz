@@ -30,9 +30,13 @@ the working tree is uploaded at each run. The jax compilation cache persists in
 a Modal volume.
 """
 
+import argparse
+import random
 import re
 import subprocess
 import sys
+import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import modal
@@ -83,8 +87,27 @@ def tests(group: str, args: str) -> int:
     return subprocess.run(command, cwd=ROOT, check=False).returncode  # noqa: S603
 
 
-@app.local_entrypoint()
-def main(group: str = '', args: str = '', gpu: str = 'T4') -> None:
-    returncode = tests.with_options(gpu=gpu).remote(group, args)
-    if returncode:
-        sys.exit(returncode)
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Run `make tests-gpu` on Modal.')
+    parser.add_argument('--group', default='', help='GROUP of `make tests-gpu`')
+    parser.add_argument('--args', default='', help='ARGS of `make tests-gpu`')
+    parser.add_argument('--gpu', default='T4', help='Modal GPU type')
+    cli = parser.parse_args()
+    with modal.enable_output(), ExitStack() as stack:
+        # Modal rate-limits creating apps, e.g. by parallel CI jobs, and its
+        # client soon gives up: retry with random backoff
+        for wait in (30, 60, 120, 240, None):
+            try:
+                stack.enter_context(app.run())
+            except modal.exception.ResourceExhaustedError:
+                if wait is None:
+                    raise
+                time.sleep(random.uniform(wait / 2, wait))  # noqa: S311
+            else:
+                break
+        returncode = tests.with_options(gpu=cli.gpu).remote(cli.group, cli.args)
+    sys.exit(returncode)
+
+
+if __name__ == '__main__':
+    main()

@@ -76,7 +76,7 @@ only-include = ["src/bartz"]
 # deps of the config/ scripts, run standalone by `make update-python-deps`
 config = ["packaging>=25.0"]
 # the Modal client, run standalone by `make tests-modal`
-modal = ["modal>=1.2.4", "setuptools-scm>=10.3.4"]
+modal = ["modal>=1.2.4", "setuptools-scm>=9.2.2"]
 dev = [
     { include-group = "config" },
     { include-group = "modal" },

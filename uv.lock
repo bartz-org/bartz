@@ -492,7 +492,7 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
     { name = "rich", specifier = ">=14.2.0" },
-    { name = "setuptools-scm", specifier = ">=10.3.4" },
+    { name = "setuptools-scm", specifier = ">=9.2.2" },
     { name = "shellcheck-py", specifier = ">=0.11.0.1" },
     { name = "snakeviz", specifier = ">=2.2.2" },
     { name = "sphinx", specifier = ">=8.2.3" },
@@ -503,7 +503,7 @@ dev = [
 ]
 modal = [
     { name = "modal", specifier = ">=1.2.4" },
-    { name = "setuptools-scm", specifier = ">=10.3.4" },
+    { name = "setuptools-scm", specifier = ">=9.2.2" },
 ]
 
 [[package]]

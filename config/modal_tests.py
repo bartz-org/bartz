@@ -26,7 +26,7 @@
 Run `make tests-gpu` on a cloud GPU with Modal, see `make tests-modal`.
 
 The image holds the locked dependencies, so it's rebuilt only when they change;
-the working tree, minus `.git`, is uploaded at each run. The jax compilation
+the files git doesn't ignore are uploaded at each run. The jax compilation
 cache persists in a Modal volume.
 """
 
@@ -38,6 +38,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
+from functools import cache
 from pathlib import Path
 
 import modal
@@ -65,6 +66,18 @@ def bartz_version() -> str:
     return get_version()
 
 
+@cache
+def checkout() -> frozenset[Path]:
+    """List the files git doesn't ignore, the ones to upload."""
+    files = subprocess.run(
+        ('git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'),  # noqa: S607
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return frozenset(Path(f) for f in files.split('\0') if f)
+
+
 image = (
     modal.Image.debian_slim()
     .apt_install('git', 'make')  # git for GitPython in tests/test_config.py
@@ -79,11 +92,7 @@ image = (
     )
     # `uv run` in the Makefile installs bartz into this environment
     .env({'UV_PROJECT_ENVIRONMENT': '/deps/.venv'})
-    .add_local_dir(
-        '.',
-        ROOT,
-        ignore=['.git', '.venv', '**/__pycache__', 'config/jax_cache', '_site'],
-    )
+    .add_local_dir('.', ROOT, ignore=lambda path: path not in checkout())
 )
 
 app = modal.App('bartz-tests', image=image)
@@ -93,7 +102,7 @@ jax_cache = modal.Volume.from_name('bartz-jax-cache', create_if_missing=True, ve
 @app.function(gpu='T4', cpu=4, timeout=3600, volumes={'/jax_cache': jax_cache})
 def tests(group: str, args: str, version: str) -> int:
     Path(ROOT, 'config', 'jax_cache').symlink_to('/jax_cache')
-    command = ['make', 'tests-gpu', f'GROUP={group}', f'ARGS={args}']
+    command = ('make', 'tests-gpu', f'GROUP={group}', f'ARGS={args}')
     env = dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION=version)
     # the arguments come from the developer or CI running this
     return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode  # noqa: S603

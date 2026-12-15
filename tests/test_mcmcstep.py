@@ -1053,7 +1053,7 @@ class TestReduction:
         for config in configs:
             with (
                 subtests.test(config=repr(config)),
-                pytest.raises(TypeError, match='narrower'),
+                pytest.raises(TypeError, match='promotion'),
             ):
                 jit(partial(config._reduce, values, indices, **reduce_kw)).trace()
 

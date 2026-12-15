@@ -101,8 +101,8 @@ class ReductionConfig(Module):
             datapoints whose index is not amongst them. The bins shall be
             distinct, but for those past `size`, which reduce to zero.
         dtype
-            The dtype of the output and of the accumulation, not narrower than
-            the values' dtype; the values are kept in their own, possibly
+            The dtype of the output and of the accumulation, which the values'
+            dtype shall promote to; the values are kept in their own, possibly
             narrower, dtype until accumulated.
         data_sharded
             Whether the data axis is sharded; if true, the result is
@@ -116,15 +116,21 @@ class ReductionConfig(Module):
         Raises
         ------
         TypeError
-            If `values` is not a scalar and `dtype` is narrower than its dtype.
+            If `values` is not a scalar and its dtype does not promote to
+            `dtype`.
         """
         ...
 
 
 def check_dtype(values: Shaped[Array, '*shape'], dtype: DTypeLike) -> None:
-    """Forbid accumulating non-scalar `values` in a dtype narrower than theirs."""
-    if values.ndim and jnp.promote_types(values.dtype, dtype) != jnp.dtype(dtype):
-        msg = f'cannot accumulate {values.dtype} values in narrower {jnp.dtype(dtype)}'
+    """Forbid accumulating non-scalar `values` in a dtype they don't promote to."""
+    target = jnp.dtype(dtype)
+    promoted = jnp.promote_types(values.dtype, target)
+    if values.ndim and promoted != target:
+        msg = (
+            f'cannot accumulate {values.dtype} into {target}: '
+            f'their promotion is {promoted} != {target}'
+        )
         raise TypeError(msg)
 
 

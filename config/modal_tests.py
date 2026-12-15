@@ -39,11 +39,12 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, suppress
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 
 import modal
-from modal.types import FileEntryType
+from modal.types import FileEntry, FileEntryType
 
 ROOT = '/root/bartz'
 
@@ -101,18 +102,25 @@ app = modal.App('bartz-tests', image=image)
 jax_cache = modal.Volume.from_name('bartz-jax-cache', create_if_missing=True, version=2)
 
 
+def last_used(volume: modal.Volume, folder: FileEntry) -> float:
+    """Read when the tests last used a cache folder, see `tests/conftest.py`."""
+    try:
+        stamp = b''.join(volume.read_file(f'{folder.path}/last-used'))
+    except FileNotFoundError:  # older than the stamp, or just being made
+        return folder.mtime
+    else:
+        return datetime.fromisoformat(stamp.decode()).timestamp()
+
+
 def prune_cache(volume: modal.Volume, max_idle: float) -> None:
-    """Delete the folders of `volume` not written to for `max_idle` seconds."""
+    """Delete the folders of `volume` the tests didn't use for `max_idle` seconds."""
     now = time.time()
     entries = volume.listdir('/')
     folders = (e for e in entries if e.type == FileEntryType.DIRECTORY)
     for folder in folders:
-        # parallel runs prune too, so the folder may vanish meanwhile; then
-        # `listdir` raises NotFoundError, `remove_file` FileNotFoundError
-        with suppress(modal.exception.NotFoundError, FileNotFoundError):
-            files = volume.listdir(folder.path)
-            last_write = max((f.mtime for f in files), default=folder.mtime)
-            if now - last_write > max_idle:
+        # parallel runs prune too, so the folder may vanish meanwhile
+        with suppress(FileNotFoundError):
+            if now - last_used(volume, folder) > max_idle:
                 print(f'Deleting {folder.path} from the jax cache, unused')
                 volume.remove_file(folder.path, recursive=True)
 

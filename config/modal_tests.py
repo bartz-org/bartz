@@ -74,7 +74,7 @@ def bartz_version() -> str:
 
 image = (
     modal.Image.debian_slim()
-    .apt_install('make')
+    .apt_install('git', 'make')  # git for GitPython in tests/test_config.py
     # `Image.uv_sync` would do this, but its toml parser chokes on pyproject.toml
     .dockerfile_commands(
         f'COPY --from=ghcr.io/astral-sh/uv:{uv_version()} /uv /usr/local/bin/uv',

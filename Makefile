@@ -79,6 +79,7 @@ help:
 	@echo "- tests-old: run unit tests on cpu with oldest supported python and dependencies"
 	@echo '- tests-gpu: like `tests` but on gpu'
 	@echo '- tests-gpu-old: like `tests-old` but on gpu'
+	@echo '- tests-modal: like `tests-gpu` but on a cloud gpu with Modal'
 	@echo "- docs: build html documentation"
 	@echo "- docs-latest: build html documentation for latest release"
 	@echo "- covreport: build html coverage report"

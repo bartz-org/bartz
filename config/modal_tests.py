@@ -26,11 +26,12 @@
 Run `make tests-gpu` on a cloud GPU with Modal, see `make tests-modal`.
 
 The image holds the locked dependencies, so it's rebuilt only when they change;
-the working tree is uploaded at each run. The jax compilation cache persists in
-a Modal volume.
+the working tree, minus `.git`, is uploaded at each run. The jax compilation
+cache persists in a Modal volume.
 """
 
 import argparse
+import os
 import random
 import re
 import subprocess
@@ -46,19 +47,34 @@ ROOT = '/root/bartz'
 
 def uv_version() -> str:
     """Read the uv version pinned for all the workflows, see `setup-uv`."""
-    if not modal.is_local():  # the container imports this file too
+    if modal.is_local():
+        config = Path('prek.toml').read_text()
+        match = re.search(
+            r'astral-sh/uv-pre-commit"\n.*# *frozen: *v?(\S+)', config, re.MULTILINE
+        )
+        assert match, 'no frozen uv-pre-commit rev in prek.toml'
+        return match.group(1)
+    else:  # the container imports this file too
         return ''
-    config = Path('prek.toml').read_text()
-    match = re.search(
-        r'astral-sh/uv-pre-commit"\n.*# *frozen: *v?(\S+)', config, re.MULTILINE
-    )
-    assert match, 'no frozen uv-pre-commit rev in prek.toml'
-    return match.group(1)
+
+
+def bartz_version() -> str:
+    """Version the checkout with `git describe`, for hatch-vcs without `.git`."""
+    describe = subprocess.run(
+        ('git', 'describe', '--tags', '--match=v*', '--long', '--dirty'),  # noqa: S607
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    match = re.fullmatch(r'v(.+)-(\d+)-g(\w+)(-dirty)?\n', describe)
+    assert match, f'unexpected `git describe` output {describe!r}'
+    tag, distance, commit, dirty = match.groups()
+    return f'{tag}.post{distance}+g{commit}' + ('.dirty' if dirty else '')
 
 
 image = (
     modal.Image.debian_slim()
-    .apt_install('git', 'make')
+    .apt_install('make')
     # `Image.uv_sync` would do this, but its toml parser chokes on pyproject.toml
     .dockerfile_commands(
         f'COPY --from=ghcr.io/astral-sh/uv:{uv_version()} /uv /usr/local/bin/uv',
@@ -71,7 +87,9 @@ image = (
     # `uv run` in the Makefile installs bartz into this environment
     .env({'UV_PROJECT_ENVIRONMENT': '/deps/.venv'})
     .add_local_dir(
-        '.', ROOT, ignore=['.venv', '**/__pycache__', 'config/jax_cache', '_site']
+        '.',
+        ROOT,
+        ignore=['.git', '.venv', '**/__pycache__', 'config/jax_cache', '_site'],
     )
 )
 
@@ -80,11 +98,12 @@ jax_cache = modal.Volume.from_name('bartz-jax-cache', create_if_missing=True, ve
 
 
 @app.function(gpu='T4', cpu=4, timeout=3600, volumes={'/jax_cache': jax_cache})
-def tests(group: str, args: str) -> int:
+def tests(group: str, args: str, version: str) -> int:
     Path(ROOT, 'config', 'jax_cache').symlink_to('/jax_cache')
     command = ['make', 'tests-gpu', f'GROUP={group}', f'ARGS={args}']
+    env = dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION=version)
     # the arguments come from the developer or CI running this
-    return subprocess.run(command, cwd=ROOT, check=False).returncode  # noqa: S603
+    return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode  # noqa: S603
 
 
 def main() -> None:
@@ -93,6 +112,7 @@ def main() -> None:
     parser.add_argument('--args', default='', help='ARGS of `make tests-gpu`')
     parser.add_argument('--gpu', default='T4', help='Modal GPU type')
     cli = parser.parse_args()
+    version = bartz_version()
     with modal.enable_output(), ExitStack() as stack:
         # Modal rate-limits creating apps, e.g. by parallel CI jobs, and its
         # client soon gives up: retry with random backoff
@@ -105,7 +125,8 @@ def main() -> None:
                 time.sleep(random.uniform(wait / 2, wait))  # noqa: S311
             else:
                 break
-        returncode = tests.with_options(gpu=cli.gpu).remote(cli.group, cli.args)
+        remote = tests.with_options(gpu=cli.gpu).remote
+        returncode = remote(cli.group, cli.args, version)
     sys.exit(returncode)
 
 

@@ -344,6 +344,7 @@ jobs:
       - diffcov
       - benchmarks
       - dev-commands
+      # not tests-gpu, which is experimental for now
     steps:
       - name: Check the needed jobs passed or were skipped
         run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false

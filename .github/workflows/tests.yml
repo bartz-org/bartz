@@ -330,6 +330,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   required-dummy:
+    # The one check required to merge. A skipped job counts as passed for a
+    # required check, and a job is skipped when a job it needs fails, so run
+    # always and fail if a needed job did not pass. For the same reason, list
+    # here every job to wait for, including the ones the others need.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     needs:
       - lint
@@ -340,5 +345,5 @@ jobs:
       - benchmarks
       - dev-commands
     steps:
-      - name: Do nothing
-        run: echo "Hey doc what's up"
+      - name: Check the needed jobs passed or were skipped
+        run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false

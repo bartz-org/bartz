@@ -27,7 +27,8 @@ Run `make tests-gpu` on a cloud GPU with Modal, see `make tests-modal`.
 
 The image holds the locked dependencies, so it's rebuilt only when they change;
 the files git doesn't ignore are uploaded at each run. The jax compilation
-cache persists in a Modal volume.
+cache persists in a Modal volume, which keeps a folder per python and jax
+version until it goes unused for 15 days.
 """
 
 import argparse
@@ -37,11 +38,12 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import cache
 from pathlib import Path
 
 import modal
+from modal.types import FileEntryType
 
 ROOT = '/root/bartz'
 
@@ -99,6 +101,22 @@ app = modal.App('bartz-tests', image=image)
 jax_cache = modal.Volume.from_name('bartz-jax-cache', create_if_missing=True, version=2)
 
 
+def prune_cache(volume: modal.Volume, max_idle: float) -> None:
+    """Delete the folders of `volume` not written to for `max_idle` seconds."""
+    now = time.time()
+    entries = volume.listdir('/')
+    folders = (e for e in entries if e.type == FileEntryType.DIRECTORY)
+    for folder in folders:
+        # parallel runs prune too, so the folder may vanish meanwhile; then
+        # `listdir` raises NotFoundError, `remove_file` FileNotFoundError
+        with suppress(modal.exception.NotFoundError, FileNotFoundError):
+            files = volume.listdir(folder.path)
+            last_write = max((f.mtime for f in files), default=folder.mtime)
+            if now - last_write > max_idle:
+                print(f'Deleting {folder.path} from the jax cache, unused')
+                volume.remove_file(folder.path, recursive=True)
+
+
 @app.function(gpu='T4', cpu=4, timeout=3600, volumes={'/jax_cache': jax_cache})
 def tests(group: str, args: str, version: str) -> int:
     Path(ROOT, 'config', 'jax_cache').symlink_to('/jax_cache')
@@ -115,6 +133,7 @@ def main() -> None:
     parser.add_argument('--gpu', default='T4', help='Modal GPU type')
     cli = parser.parse_args()
     version = bartz_version()
+    prune_cache(jax_cache, max_idle=15 * 24 * 3600)
     with modal.enable_output(), ExitStack() as stack:
         # Modal rate-limits creating apps, e.g. by parallel CI jobs, and its
         # client soon gives up: retry with random backoff

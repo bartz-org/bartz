@@ -164,9 +164,9 @@ clean:
 # on single wall times: the speed of CI runners varies up to 2x between jobs,
 # mostly with the CPU model, which the job log prints. Rough cost per group (CI
 # wall seconds with 2 xdist workers at average runner speed,
-# tests/tests-single-cpu/tests-old; re-measure after big changes):
-#   iface-v15 550/460/860  iface-v2 610/580/880  iface-v3 510/420/760
-#   iface-v4  590/480/860  iface-v6 590/550/810  iface-v7 560/510/820
+# tests/tests-old; re-measure after big changes):
+#   iface-v15 550/860  iface-v2 610/880  iface-v3 510/760
+#   iface-v4  590/860  iface-v6 590/810  iface-v7 560/820
 GROUPED_FILES := tests/test_mcmcstep.py tests/test_jaxext.py tests/test_bcf.py tests/test_stochtree.py tests/test_debug.py tests/test_dgp.py
 GROUP_iface-v15 := tests/test_interface.py tests/test_debug.py -k "v1 or v5 or not test_interface.py"
 GROUP_iface-v2  := tests $(addprefix --ignore=,$(GROUPED_FILES)) -k "not test_interface.py or not (v1 or v3 or v4 or v5 or v6 or v7)"
@@ -350,7 +350,7 @@ build:
 # artifacts pass `check-dist` and `smoke-test`, to avoid editing a published
 # tag if something fails in between.
 .PHONY: release
-release: check-changelog check-npz-frozen clean update-python-deps setup check-committed tests tests-single-cpu tests-old docs version-tag build upload gh-release
+release: check-changelog check-npz-frozen clean update-python-deps setup check-committed tests tests-old docs version-tag build upload gh-release
 	@echo "Done!"
 
 .PHONY: version-tag

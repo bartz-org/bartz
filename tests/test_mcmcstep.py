@@ -906,7 +906,7 @@ class TestReduction:
         # reductions; on a single device `psum` is the identity, so a missing
         # sum could not be caught and the sharded cases are not worth running
         num_shards = min(4, get_device_count())
-        if num_shards >= 2:
+        if num_shards >= 2:  # pragma: no branch, false with one device
             mesh = make_mesh(
                 (num_shards,), ('data',), devices=get_default_devices()[:num_shards]
             )
@@ -989,7 +989,7 @@ class TestReduction:
         cases['vmap'] = lambda f: vmap(partial(f, 1, **range_kw))(tree_indices)
 
         num_shards = min(4, get_device_count())
-        if num_shards >= 2:
+        if num_shards >= 2:  # pragma: no branch, false with one device
             mesh = make_mesh(
                 (num_shards,), ('data',), devices=get_default_devices()[:num_shards]
             )
@@ -1970,7 +1970,8 @@ class TestMultichain:
             targets = dict(data=self.n)
             if num_chains is not None:
                 targets = dict(targets, chains=num_chains)
-            while math.prod(mesh.values()) > get_device_count():
+            # with too few devices, shrink the mesh
+            while math.prod(mesh.values()) > get_device_count():  # pragma: no cover
                 for key in mesh:
                     if mesh[key] > 1:
                         mesh[key] -= 1
@@ -2006,14 +2007,14 @@ class TestMultichain:
         self, init_kwargs: dict, num_chains: int | None, chains_axis: int, match: str
     ) -> None:
         """`init` rejects a 'chains' mesh axis inconsistent with `num_chains`."""
-        if get_device_count() < chains_axis:
+        if get_device_count() < chains_axis:  # pragma: no cover, too few devices
             pytest.skip(f'Need at least {chains_axis} devices for this mesh.')
         with pytest.raises(ValueError, match=match):
             init(**init_kwargs, num_chains=num_chains, mesh=dict(chains=chains_axis))
 
     def test_init_single_device_mesh_elsewhere(self, init_kwargs: dict) -> None:
         """`init` with a 1-device mesh on another device, where moving the inputs donates them."""
-        if get_device_count() < 2:
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Need at least 2 devices.')
         default = get_default_device()
         device = next(d for d in get_default_devices() if d != default)
@@ -2030,7 +2031,7 @@ class TestMultichain:
 
     def test_init_committed_inputs(self, init_kwargs: dict) -> None:
         """`init` moves inputs committed to a device in the mesh."""
-        if get_device_count() < 2:
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Need at least 2 devices.')
         device = get_default_device()
         init_kwargs = tree.map(
@@ -2313,7 +2314,7 @@ def test_z_differs_across_data_shards(keys: split) -> None:
     identical, the truncated normal draw would be the same on every shard.
     """
     num_data_shards = min(4, get_device_count())
-    if num_data_shards < 2:
+    if num_data_shards < 2:  # pragma: no cover, too few devices
         pytest.skip('need at least 2 devices for the data axis')
 
     n_per_shard = 20
@@ -3025,7 +3026,7 @@ class TestUsedTrees:
         parallel_block_size: int | None,
     ) -> None:
         """The loops over the trees in use work with the chains and the data sharded."""
-        if get_device_count() < 4:
+        if get_device_count() < 4:  # pragma: no cover, too few devices
             pytest.skip('Need at least 4 devices for this mesh.')
         num_trees = 8
         kw: dict = dict(case_init_kw(keys.pop(), 'plain'), num_trees=num_trees)

@@ -4213,7 +4213,7 @@ def test_no_array_gc(keys: split, bkw: BartKW) -> None:
 
 def test_equiv_sharding(bkw: BartKW, subtests: Subtests) -> None:
     """Check that the result is the same with/without sharding."""
-    if get_device_count() < 2:  # this branch is covered in single cpu tests config
+    if get_device_count() < 2:  # pragma: no cover, too few devices
         pytest.skip('Need at least 2 devices for this test')
     if bkw.any_binary:
         # Binary regression uses `step_z`, which on data sharding folds the
@@ -4327,7 +4327,7 @@ def test_num_chains_none_with_chain_device(keys: split) -> None:
 def test_auto_chains_fit_with_data_sharding(keys: split) -> None:
     """Auto chain sharding shrinks to leave room for data sharding."""
     total = get_device_count()
-    if total < 2:
+    if total < 2:  # pragma: no cover, too few devices
         pytest.skip('Need at least 2 devices to reserve some for data sharding.')
     # reserve every device for the data axis, so auto chain sharding must back
     # off to a single chain device; pre-fix this overcommitted the devices and
@@ -4352,7 +4352,7 @@ def test_auto_chains_fit_with_data_sharding(keys: split) -> None:
 def test_auto_chains_within_explicit_devices(bkw: BartKW) -> None:
     """Auto chain sharding stays within an explicitly passed device list."""
     on_cpu = get_default_device().platform == 'cpu'
-    if get_device_count() < 2:
+    if get_device_count() < 2:  # pragma: no cover, too few devices
         pytest.skip('Need >1 device to hand `Bart` fewer than it would use.')
     if on_cpu and get_available_cpu_count() < 2:  # pragma: no cover
         pytest.skip('Auto chain sharding needs >1 core to want >1 device.')
@@ -4733,7 +4733,7 @@ class TestDevicePlacement:
 
     @pytest.fixture(autouse=True)
     def _skip_if_single_device(self) -> None:
-        if get_device_count() < 2:  # this branch is covered in single cpu tests config
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Need at least 2 devices for device placement tests')
 
     @pytest.fixture

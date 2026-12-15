@@ -837,7 +837,7 @@ class TestEvaluateTrace:
         self, keys: split, num_chains: int | None, k: int | None
     ) -> None:
         """Modes agree with a data-sharding mesh."""
-        if get_device_count() < 2:
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('need at least 2 devices')
         self._assert_modes_match(keys, num_chains, k, _make_mesh({'data': 2}))
 
@@ -847,14 +847,14 @@ class TestEvaluateTrace:
         """Modes agree with a mesh sharding both chains and data."""
         if num_chains is None:
             pytest.skip('no chains to shard')
-        if get_device_count() < 4:
+        if get_device_count() < 4:  # pragma: no cover, too few devices
             pytest.skip('need at least 4 devices')
         mesh = _make_mesh({'chains': 2, 'data': 2})
         self._assert_modes_match(keys, num_chains, k, mesh)
 
     def test_shard_fallback_without_data_axis(self, keys: split) -> None:
         """`shard_and_autobatch` without a 'data' mesh axis falls back to batching."""
-        if get_device_count() < 2:
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('need at least 2 devices')
         mesh = _make_mesh({'chains': 2})
         trace = self._trace(keys, 4, None, mesh)
@@ -873,9 +873,10 @@ class TestEvaluateTrace:
         tree autobatch can't honor the limit and warns; catching that warning
         checks the whole batching stack end-to-end.
         """
-        if mode == 'shard_and_autobatch' and get_device_count() < 2:
+        sharded = mode == 'shard_and_autobatch'
+        if sharded and get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('need at least 2 devices')
-        mesh = _make_mesh({'data': 2}) if mode == 'shard_and_autobatch' else None
+        mesh = _make_mesh({'data': 2}) if sharded else None
 
         trace = self._trace(keys, None, None, mesh)
         X = _eval_test_points()

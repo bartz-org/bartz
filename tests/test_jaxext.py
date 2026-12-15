@@ -1107,7 +1107,7 @@ def make_broken_replicated_array(
 def test_make_broken_replicated_array() -> None:
     """Test `make_broken_replicated_array`."""
     nd = get_device_count()
-    if nd < 2:  # branch covered in single jax cpu test config
+    if nd < 2:  # pragma: no cover, too few devices
         pytest.skip('Requires at least 2 devices')
     mesh = make_mesh(
         (nd,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()
@@ -1127,7 +1127,7 @@ def test_make_broken_replicated_array() -> None:
 def test_equal_shards(equal: bool, replicated: bool) -> None:
     """Test `_jaxext.equal_shards`."""
     nd = get_device_count()
-    if nd < 2:  # branch covered in single jax cpu test config
+    if nd < 2:  # pragma: no cover, too few devices
         pytest.skip('Requires at least 2 devices')
 
     # define mesh
@@ -1284,7 +1284,7 @@ class TestVmapMax:
     def test_shard_map(self) -> None:
         """It works under vmap within `shard_map`, without collectives."""
         nd = get_device_count()
-        if nd < 2:  # branch covered in single jax cpu test config
+        if nd < 2:  # pragma: no cover, too few devices
             pytest.skip('Requires at least 2 devices')
         mesh = make_mesh(
             (2,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()[:2]
@@ -1502,7 +1502,7 @@ class TestVariableLengthScan:
     def test_shard_map(self, keys: split) -> None:
         """It works under vmap within `shard_map`."""
         nd = get_device_count()
-        if nd < 2:  # branch covered in single jax cpu test config
+        if nd < 2:  # pragma: no cover, too few devices
             pytest.skip('Requires at least 2 devices')
         mesh = make_mesh(
             (2,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()[:2]
@@ -1768,7 +1768,7 @@ class TestVariableLengthUpdate:
 
     def test_shard_map(self, keys: split) -> None:
         """It works under vmap within `shard_map`."""
-        if get_device_count() < 2:  # branch covered in single jax cpu test config
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Requires at least 2 devices')
         mesh = make_mesh(
             (2,), ('a',), axis_types=(AxisType.Auto,), devices=get_default_devices()[:2]

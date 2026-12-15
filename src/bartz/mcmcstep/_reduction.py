@@ -116,7 +116,7 @@ class ReductionConfig(Module):
         Raises
         ------
         TypeError
-            If `dtype` is narrower than the dtype of `values`.
+            If `values` is not a scalar and `dtype` is narrower than its dtype.
         """
         ...
 

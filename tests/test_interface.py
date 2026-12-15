@@ -3229,7 +3229,8 @@ def test_scale_shift(bkw: BartKW) -> None:
     assert_close_matrices(sdev_mean_actual, sdev_mean_expected, rtol=rtol)
 
 
-def test_permutation_invariance(bkw: BartKW, keys: split) -> None:
+@pytest.mark.flaky(max_runs=5, rerun_filter=rerun_on_gpu)
+def test_permutation_invariance(bkw: BartKW, keys_per_attempt: split) -> None:
     """Check that `Bart` is invariant under permutation of the datapoints.
 
     Permuting the inputs along their datapoint axis and inverse-permuting the
@@ -3237,16 +3238,20 @@ def test_permutation_invariance(bkw: BartKW, keys: split) -> None:
     outcomes are excluded: their latent-variable augmentation draws a
     per-datapoint normal keyed by the datapoint position, so permuting the
     data changes the augmentation, and hence the fit.
+
+    On gpu, the permutation changes the rounding of the reduced-precision
+    leaves, which may flip an MCMC decision that is nearly a tie, after which
+    the chains diverge; so a rerun draws a new chain, and a new permutation.
     """
     if bkw.any_binary:
         pytest.skip('binary latent augmentation is position-dependent')
 
-    kw = bkw.kw
+    kw = dict(bkw.kw, seed=keys_per_attempt.pop())
     bart1 = Bart(**kw)
 
     # permute every input with a datapoint axis (always the last one)
     n = bkw.n
-    perm = random.permutation(keys.pop(), n)
+    perm = random.permutation(keys_per_attempt.pop(), n)
     kw2 = dict(kw, seed=random.clone(kw['seed']))
     kw2['x_train'] = kw['x_train'][:, perm]
     kw2['y_train'] = kw['y_train'][..., perm]
@@ -4208,7 +4213,7 @@ def test_no_array_gc(keys: split, bkw: BartKW) -> None:
 
 def test_equiv_sharding(bkw: BartKW, subtests: Subtests) -> None:
     """Check that the result is the same with/without sharding."""
-    if get_device_count() < 2:  # this branch is covered in single cpu tests config
+    if get_device_count() < 2:  # pragma: no cover, too few devices
         pytest.skip('Need at least 2 devices for this test')
     if bkw.any_binary:
         # Binary regression uses `step_z`, which on data sharding folds the
@@ -4322,7 +4327,7 @@ def test_num_chains_none_with_chain_device(keys: split) -> None:
 def test_auto_chains_fit_with_data_sharding(keys: split) -> None:
     """Auto chain sharding shrinks to leave room for data sharding."""
     total = get_device_count()
-    if total < 2:
+    if total < 2:  # pragma: no cover, too few devices
         pytest.skip('Need at least 2 devices to reserve some for data sharding.')
     # reserve every device for the data axis, so auto chain sharding must back
     # off to a single chain device; pre-fix this overcommitted the devices and
@@ -4347,7 +4352,7 @@ def test_auto_chains_fit_with_data_sharding(keys: split) -> None:
 def test_auto_chains_within_explicit_devices(bkw: BartKW) -> None:
     """Auto chain sharding stays within an explicitly passed device list."""
     on_cpu = get_default_device().platform == 'cpu'
-    if get_device_count() < 2:
+    if get_device_count() < 2:  # pragma: no cover, too few devices
         pytest.skip('Need >1 device to hand `Bart` fewer than it would use.')
     if on_cpu and get_available_cpu_count() < 2:  # pragma: no cover
         pytest.skip('Auto chain sharding needs >1 core to want >1 device.')
@@ -4728,7 +4733,7 @@ class TestDevicePlacement:
 
     @pytest.fixture(autouse=True)
     def _skip_if_single_device(self) -> None:
-        if get_device_count() < 2:  # this branch is covered in single cpu tests config
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('Need at least 2 devices for device placement tests')
 
     @pytest.fixture

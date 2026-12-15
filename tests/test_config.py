@@ -129,6 +129,8 @@ def test_clustered_releases() -> None:
 def test_benchmarked_version_tags() -> None:
     """Check the selection on the actual repository."""
     root = Path(__file__).parent.parent
+    if not (root / '.git').exists():  # pragma: no cover, on Modal
+        pytest.skip('needs the git repository')
     tags = benchmarked_version_tags(root)
     assert len(tags) == NUM_SELECTED
     assert all(tag.version >= MIN_VERSION for tag in tags)

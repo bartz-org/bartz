@@ -24,11 +24,14 @@
 
 """Pytest configuration."""
 
+import os
 import sys
 from collections import Counter
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from importlib.metadata import version
 from importlib.util import cache_from_source
+from pathlib import Path
 from re import fullmatch
 from types import CodeType
 
@@ -108,12 +111,17 @@ if jax.__version_info__ >= (0, 9, 1):
 # enable compilation cache, in a directory specific to the python and jax
 # versions because jax chokes on a cache written by a different version
 major, minor, *_ = sys.version_info
-config.update(
-    'jax_compilation_cache_dir',
-    f'config/jax_cache/py{major}.{minor}-jax{jax.__version__}',
-)
+cache_dir = Path(f'config/jax_cache/py{major}.{minor}-jax{jax.__version__}')
+config.update('jax_compilation_cache_dir', str(cache_dir))
 config.update('jax_persistent_cache_min_entry_size_bytes', -1)
 config.update('jax_persistent_cache_min_compile_time_secs', 0)
+
+# timestamp the use of the cache for `prune_cache` in config/modal_tests.py,
+# through a rename so the file is never seen half-written
+cache_dir.mkdir(parents=True, exist_ok=True)
+partial = cache_dir / f'last-used.{os.getpid()}'
+partial.write_text(datetime.now(UTC).isoformat())
+partial.replace(cache_dir / 'last-used')
 
 _ATTEMPTS: Counter[str] = Counter()
 

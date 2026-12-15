@@ -101,8 +101,9 @@ class ReductionConfig(Module):
             datapoints whose index is not amongst them. The bins shall be
             distinct, but for those past `size`, which reduce to zero.
         dtype
-            The dtype of the output and of the accumulation; the values are
-            kept in their own, possibly narrower, dtype until accumulated.
+            The dtype of the output and of the accumulation, which the values'
+            dtype shall promote to; the values are kept in their own, possibly
+            narrower, dtype until accumulated.
         data_sharded
             Whether the data axis is sharded; if true, the result is
             psum-reduced across the ``'data'`` axis of the enclosing
@@ -111,8 +112,26 @@ class ReductionConfig(Module):
         Returns
         -------
         The per-bin sums, with the same leading dimensions as `values` and the bins on the trailing axis.
+
+        Raises
+        ------
+        TypeError
+            If `values` is not a scalar and its dtype does not promote to
+            `dtype`.
         """
         ...
+
+
+def check_dtype(values: Shaped[Array, '*shape'], dtype: DTypeLike) -> None:
+    """Forbid accumulating non-scalar `values` in a dtype they don't promote to."""
+    target = jnp.dtype(dtype)
+    promoted = jnp.promote_types(values.dtype, target)
+    if values.ndim and promoted != target:
+        msg = (
+            f'cannot accumulate {values.dtype} into {target}: '
+            f'their promotion is {promoted} != {target}'
+        )
+        raise TypeError(msg)
 
 
 def resolve_subset(
@@ -187,14 +206,14 @@ class BatchedReduction(ReductionConfig):
     ) -> Shaped[Array, '*batch_shape {getattr(subset,"size",size)}']:
         values = jnp.asarray(values)
         assert values.ndim == 0 or values.shape[-1:] == indices.shape
+        check_dtype(values, dtype)
         size, indices = resolve_subset(indices, size, subset)
         batch_shape = values.shape[:-1]
 
-        # Cast `values` explicitly. The scatter buffer is in `dtype`, which
-        # might be narrower than `values.dtype`. Conversely, when
-        # `values.dtype` is narrower than `dtype`, this formally creates a
-        # larger intermediate array, but under jit either it was already
-        # materialized anyway or the cast is fused into the reduction.
+        # Cast `values` explicitly to the dtype of the scatter buffer. When
+        # `values.dtype` is narrower, this formally creates a larger
+        # intermediate array, but under jit either it was already materialized
+        # anyway or the cast is fused into the reduction.
         values = values.astype(dtype)
 
         if self.num_batches is None:
@@ -430,6 +449,7 @@ class OneHotReduction(ReductionConfig):
     ) -> Shaped[Array, '*batch_shape {getattr(subset,"size",size)}']:
         values = jnp.asarray(values)
         assert values.ndim == 0 or values.shape[-1:] == indices.shape
+        check_dtype(values, dtype)
 
         # a scalar value is the count case, weighting each datapoint by `values`;
         # it broadcasts in the scatter/multiply paths, only matmul needs a vector

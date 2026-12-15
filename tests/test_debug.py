@@ -669,7 +669,7 @@ class TestSampleModel:
 
     def test_data_sharded(self, keys: split) -> None:
         """Sampling and rebuilding reject a state with the data sharded."""
-        if get_device_count() < 2:
+        if get_device_count() < 2:  # pragma: no cover, too few devices
             pytest.skip('need at least 2 devices for the data axis')
         state = self.init(keys.pop(), mesh={'data': 2})
         match = 'with the data sharded is not supported'

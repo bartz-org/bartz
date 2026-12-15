@@ -59,17 +59,10 @@ def uv_version() -> str:
 
 
 def bartz_version() -> str:
-    """Version the checkout with `git describe`, for hatch-vcs without `.git`."""
-    describe = subprocess.run(
-        ('git', 'describe', '--tags', '--match=v*', '--long', '--dirty'),  # noqa: S607
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    match = re.fullmatch(r'v(.+)-(\d+)-g(\w+)(-dirty)?\n', describe)
-    assert match, f'unexpected `git describe` output {describe!r}'
-    tag, distance, commit, dirty = match.groups()
-    return f'{tag}.post{distance}+g{commit}' + ('.dirty' if dirty else '')
+    """Version the checkout like hatch-vcs, which can't without `.git`."""
+    from setuptools_scm import get_version  # noqa: PLC0415, not in the container
+
+    return get_version()
 
 
 image = (

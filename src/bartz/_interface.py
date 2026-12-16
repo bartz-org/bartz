@@ -2992,7 +2992,22 @@ def _predict_from_latent(
             kind=kind,
             level=level,
         )
-    return out
+    return shard_test_points(out, trace.mesh)
+
+
+def shard_test_points(x: Prediction, mesh: Mesh | None) -> Prediction:
+    """Shard the last axis of `x`, the test points, over the mesh 'data' axis.
+
+    XLA carries this sharding over from the inputs, but may drop it from
+    outputs it folds into constants, like the NaN intervals of binary outcomes.
+    """
+    if mesh is None or 'data' not in mesh.axis_names:
+        return x
+    else:
+        spec = (PartitionSpec.UNCONSTRAINED,) * (x.ndim - 1) + ('data',)
+        return lax.with_sharding_constraint(
+            x, NamedSharding(mesh, PartitionSpec(*spec))
+        )
 
 
 def summarize_latent(

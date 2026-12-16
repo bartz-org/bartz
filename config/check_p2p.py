@@ -30,9 +30,10 @@ other's memory, but direct copies between them leave the destination as it
 was. jax enables this peer access, so arrays moved between GPUs silently come
 out as zeros or stale data. This copies random bytes from each GPU to each
 other one, with peer access off (the driver goes through the host) and on, and
-compares. On some machines only the first process to copy gets corrupted data,
-so run this before anything else. It uses only the driver's `libcuda.so.1`, so
-it runs on any machine with GPUs and Python.
+compares. On some machines the corruption comes and goes from one process to
+the next, so passing doesn't prove a machine sound; failing proves it broken.
+It uses only the driver's `libcuda.so.1`, so it runs on any machine with GPUs
+and Python.
 
 Exits with status 0 if all copies are correct, 2 if some are corrupted.
 """

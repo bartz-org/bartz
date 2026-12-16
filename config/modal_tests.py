@@ -28,9 +28,11 @@ Run `make tests-gpu` on a cloud GPU with Modal, see `make tests-modal`.
 The image holds the locked dependencies, so it's rebuilt only when they change;
 the files git doesn't ignore are uploaded at each run. The jax compilation
 cache persists in a Modal volume, which keeps a folder per python and jax
-version until it goes unused for 15 days. Some Modal machines corrupt copies
-between their GPUs, so the tests first run `config/check_p2p.py`, and move to
-another machine if it fails.
+version until it goes unused for 15 days.
+
+Many Modal machines with several T4s corrupt copies between their GPUs, at
+times, so CI uses L4s, which have all been sound so far. In case, the tests
+first run `config/check_p2p.py`, and move to another machine if it fails.
 """
 
 import argparse

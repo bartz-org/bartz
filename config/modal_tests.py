@@ -30,9 +30,10 @@ the files git doesn't ignore are uploaded at each run. The jax compilation
 cache persists in a Modal volume, which keeps a folder per python and jax
 version until it goes unused for 15 days.
 
-Many Modal machines with several T4s corrupt copies between their GPUs, at
-times, so CI uses L4s, which have all been sound so far. In case, the tests
-first run `config/check_p2p.py`, and move to another machine if it fails.
+Use T4s only one at a time: on many Modal machines with several T4s, copies
+between the GPUs come out as zeros or stale data in some processes and not in
+others, so arrays jax moves between GPUs are silently wrong. For several GPUs,
+use L4s, which have all been sound.
 """
 
 import argparse
@@ -51,8 +52,6 @@ import modal
 from modal.types import FileEntry, FileEntryType
 
 ROOT = '/root/bartz'
-P2P_CORRUPTED = 2  # exit status of config/check_p2p.py
-MAX_MACHINES = 10
 
 
 def uv_version() -> str:
@@ -131,22 +130,8 @@ def prune_cache(volume: modal.Volume, max_idle: float) -> None:
                 volume.remove_file(folder.path, recursive=True)
 
 
-@app.function(
-    gpu='T4',
-    cpu=4,
-    timeout=3600,
-    volumes={'/jax_cache': jax_cache},
-    # a new container for each call, so a retry gets another machine
-    max_inputs=1,  # WORKAROUND(modal<1.3.0): single_use_containers=True
-)
-def tests(group: str, args: str, version: str) -> int | None:
-    """Run the tests, or return `None` if the GPUs corrupt copies."""
-    check = (sys.executable, 'config/check_p2p.py')
-    p2p = subprocess.run(check, cwd=ROOT, check=False)  # noqa: S603
-    if p2p.returncode == P2P_CORRUPTED:
-        return None
-    p2p.check_returncode()
-
+@app.function(gpu='T4', cpu=4, timeout=3600, volumes={'/jax_cache': jax_cache})
+def tests(group: str, args: str, version: str) -> int:
     Path(ROOT, 'config', 'jax_cache').symlink_to('/jax_cache')
     command = ('make', 'tests-gpu', f'GROUP={group}', f'ARGS={args}')
     env = dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION=version)
@@ -158,7 +143,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='Run `make tests-gpu` on Modal.')
     parser.add_argument('--group', default='', help='GROUP of `make tests-gpu`')
     parser.add_argument('--args', default='', help='ARGS of `make tests-gpu`')
-    parser.add_argument('--gpu', default='T4', help='Modal GPU type')
+    parser.add_argument(
+        '--gpu', default='T4', help="Modal GPU type. Don't use T4:<N>, it's broken"
+    )
     cli = parser.parse_args()
     version = bartz_version()
     prune_cache(jax_cache, max_idle=15 * 24 * 3600)
@@ -175,13 +162,7 @@ def main() -> None:
             else:
                 break
         remote = tests.with_options(gpu=cli.gpu).remote
-        for _ in range(MAX_MACHINES):
-            returncode = remote(cli.group, cli.args, version)
-            if returncode is not None:
-                break
-            print('The GPUs corrupt copies, moving to another machine', flush=True)
-        else:
-            returncode = f'The GPUs corrupted copies on {MAX_MACHINES} machines'
+        returncode = remote(cli.group, cli.args, version)
     sys.exit(returncode)
 
 

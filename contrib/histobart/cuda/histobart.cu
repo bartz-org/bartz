@@ -421,7 +421,6 @@ int launch_gsweep_k(cudaStream_t stream, GSweepArgs a, int ipt, int threads) {
   if (a.rows == 0 || a.n == 0) return 0;
 
   const bool single = threads <= 0 && ipt <= 0 && a.n <= kSweepSingleBlockItems;
-  const int64_t total = a.n * a.rows;
   if (threads <= 0)
     threads = single ? 512 : 256;
   threads = (threads + 31) / 32 * 32;

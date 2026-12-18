@@ -1,40 +1,43 @@
-// MIT License
-//
-// Copyright (c) 2026 histobart contributors
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+/* bartz/src/bartz/mcmcstep/_cuda/src/sparse.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 
-// histobart: variable selection. The table of split probabilities the
+// Variable selection. The table of split probabilities the
 // proposals draw from, and bartz's step_sparse (step_s with its data
 // augmentation, step_theta) as a chain of small kernels.
 #pragma once
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
-#include "histobart_draws.cuh"
-#include "histobart_forest.cuh"
-#include "histobart_rng.cuh"
+#include "kernels.h"
+#include "draws.cuh"
+#include "forest.cuh"
+#include "rng.cuh"
 
-namespace histobart {
+namespace bartz {
 
-using SparseArgs = ::HistobartSparseArgs;
+using SparseArgs = ::BartzSparseArgs;
 
 constexpr int kSparseThreads = 256;
 constexpr float kLogHuge = 46.051701859880914f;  // 20 log(10)
@@ -594,4 +597,4 @@ __global__ void sparse_theta_kernel(SparseArgs a) {
   a.theta_out[row] = rho * expf(edge(at) + width * t);
 }
 
-}  // namespace histobart
+}  // namespace bartz

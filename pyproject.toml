@@ -189,7 +189,6 @@ exclude = [
     ".asv",
     "*.ipynb",
     "benchmarks/latest_bartz",
-    "contrib",
     "src/bartz/_version.py",
 ]
 cache-dir = "config/ruff_cache"
@@ -374,4 +373,4 @@ unused-ignore-comment = "error"
 
 [tool.ty.src]
 # example notebooks shall stay simple and typing-free
-exclude = ["contrib/", "docs/examples/"]
+exclude = ["docs/examples/"]

@@ -1,4 +1,29 @@
-// histobart: the passes over the datapoints of a BART MCMC step outside the
+/* bartz/src/bartz/mcmcstep/_cuda/src/data.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// The passes over the datapoints of a BART MCMC step outside the
 // tree loop. `pre_kernel` accumulates the mean square of the residuals and
 // samples the latent variable of binary regression; `cov_kernel` reduces the
 // scaled residuals to their second moments for the error covariance update.
@@ -8,13 +33,13 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
-#include "histobart_rng.cuh"
+#include "kernels.h"
+#include "rng.cuh"
 
-namespace histobart {
+namespace bartz {
 
-using DataArgs = ::HistobartDataArgs;
-using CovArgs = ::HistobartCovArgs;
+using DataArgs = ::BartzDataArgs;
+using CovArgs = ::BartzCovArgs;
 
 __device__ __forceinline__ float dload(const float* p, int64_t i) { return p[i]; }
 __device__ __forceinline__ float dload(const __half* p, int64_t i) {
@@ -197,4 +222,4 @@ __global__ void cov_kernel(CovArgs a) {
   }
 }
 
-}  // namespace histobart
+}  // namespace bartz

@@ -1,4 +1,29 @@
-// histobart grow: the pass over the leaf indices of the parallel stage of a
+/* bartz/src/bartz/mcmcstep/_cuda/src/grow.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// Grow: the pass over the leaf indices of the parallel stage of a
 // BART MCMC step, for all trees in one kernel. For each tree it
 //   1. applies the prune pending from the previous step (right child -> left),
 //   2. applies the proposed grow move: the datapoints in the grown leaf whose
@@ -13,11 +38,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
+#include "kernels.h"
 
-namespace histobart {
+namespace bartz {
 
-using GrowArgs = ::HistobartGrowArgs;
+using GrowArgs = ::BartzGrowArgs;
 
 enum GrowTerm : int {
   kGrowFlags, kPruneRight, kPruneLeft, kGrowLeft, kGrowRight, kGrowVar,
@@ -208,4 +233,4 @@ __global__ void grow_kernel(GrowArgs a) {
   }
 }
 
-}  // namespace histobart
+}  // namespace bartz

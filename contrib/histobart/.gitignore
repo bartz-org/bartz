@@ -1,5 +1,0 @@
-.venv/
-*.o
-*.so
-__pycache__/
-results/

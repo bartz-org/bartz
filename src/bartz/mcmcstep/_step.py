@@ -27,7 +27,7 @@
 import math
 from dataclasses import replace
 from functools import partial
-from typing import Any, Literal
+from typing import Literal
 
 from equinox import AbstractVar
 from jax import default_backend, lax, named_call, random, tree, vmap
@@ -67,6 +67,7 @@ from bartz._jaxext import (
 )
 from bartz._jaxext.random import categorical, loggamma, poisson
 from bartz.grove import is_leaf_used, node_to_leaf_index, var_histogram
+from bartz.mcmcstep._cuda import CudaReduction
 from bartz.mcmcstep._moves import Moves, propose_moves, split_range
 from bartz.mcmcstep._reduction import (
     AutoOneHotOrPopcountReduction,
@@ -136,20 +137,24 @@ def step(key: Key[Array, ''], state: State) -> State:
     return step_config(state)
 
 
-@named_call
-def data_config(state: State) -> Any:  # noqa: ANN401
-    """Return the reduction config that does the passes over the data, if any."""
-    config: Any = state.config.resid_reduction_config
-    if (
-        getattr(config, 'data', False)
-        and default_backend() == 'gpu'
-        and config._can_data(state)  # noqa: SLF001
-    ):
+def cuda_config(config: ReductionConfig) -> CudaReduction | None:
+    """Return `config` if it asks for the CUDA kernels and they can run."""
+    if isinstance(config, CudaReduction) and default_backend() == 'gpu':
         return config
     else:
         return None
 
 
+def data_config(state: State) -> CudaReduction | None:
+    """Return the config of the kernels for the updates other than the trees, if any."""
+    config = cuda_config(state.config.resid_reduction_config)
+    if config is not None and config.data and config._can_data(state):  # noqa: SLF001
+        return config
+    else:
+        return None
+
+
+@named_call
 def step_resid_inexact_integral(state: State) -> State:
     """Accumulate the mean square of the residuals subject to rounding.
 
@@ -216,18 +221,12 @@ def step_trees(key: Key[Array, ''], state: State) -> State:
     -----
     This function zeroes the proposal counters.
     """
-    config: Any = state.config.resid_reduction_config
-    if (
-        getattr(config, 'trees', False)
-        and default_backend() == 'gpu'
-        and config._can_step_trees(state)  # noqa: SLF001
-    ):
+    config = cuda_config(state.config.resid_reduction_config)
+    if config is not None and config.trees and config._can_step_trees(state):  # noqa: SLF001
         return config._step_trees(key, state)  # noqa: SLF001
     keys = split(key)
     if (
-        getattr(config, 'propose', False)
-        and default_backend() == 'gpu'
-        and config._can_propose(state.forest)  # noqa: SLF001
+        config is not None and config.propose and config._can_propose(state.forest)  # noqa: SLF001
     ):
         moves = config._propose(keys.pop(), state.forest)  # noqa: SLF001
     else:
@@ -266,9 +265,9 @@ def accept_moves_and_sample_leaves(
     A new (valid) BART mcmc state.
     """
     keys = split(key)
-    config: Any = state.config.resid_reduction_config
-    if getattr(config, 'fused', False) and config._can_fuse(state):  # noqa: SLF001
-        # the reduction config does everything in one pass over the data
+    config = cuda_config(state.config.resid_reduction_config)
+    if config is not None and config.fused and config._can_fuse(state):  # noqa: SLF001
+        # a kernel does everything in one pass over the data
         state, moves = config._accept_moves(keys.pop(), keys.pop(), state, moves)  # noqa: SLF001
     else:
         pso = accept_moves_parallel_stage(keys.pop(), state, moves)
@@ -720,34 +719,27 @@ def update_leaf_indices_and_related_caches(
     )
 
 
-def grow_config(state: State) -> Any:  # noqa: ANN401
-    """Return the reduction config that can update the leaf indices itself, if any."""
-    configs: tuple[Any, ...] = (
-        state.config.count_reduction_config,
-        state.config.resid_reduction_config,
-    )
-    for config in configs:
-        if (
-            getattr(config, 'grow', False)
-            and default_backend() == 'gpu'
-            and config._can_grow(state)  # noqa: SLF001
-        ):
+def grow_config(state: State) -> CudaReduction | None:
+    """Return the config of the kernel that updates the leaf indices, if any."""
+    configs = (state.config.count_reduction_config, state.config.resid_reduction_config)
+    for config in map(cuda_config, configs):
+        if config is not None and config.grow and config._can_grow(state):  # noqa: SLF001
             return config
     return None
 
 
 def can_grow(state: State) -> bool:
-    """Whether a reduction config can update the leaf indices itself."""
+    """Whether a kernel updates the leaf indices."""
     return grow_config(state) is not None
 
 
 def grow_leaf_indices_and_counts(
     state: State, moves: Moves
 ) -> LeafIndicesAndRelatedCaches:
-    """Implement `update_leaf_indices_and_related_caches` with a reduction config."""
-    return LeafIndicesAndRelatedCaches(
-        **grow_config(state)._grow(state, moves)  # noqa: SLF001
-    )
+    """Implement `update_leaf_indices_and_related_caches` with a kernel."""
+    config = grow_config(state)
+    assert config is not None
+    return LeafIndicesAndRelatedCaches(**config._grow(state, moves))  # noqa: SLF001
 
 
 @vmap
@@ -1608,9 +1600,9 @@ def accept_moves_sequential_stage(
     unroll = pso.state.config.sequential_unroll if used_trees is None else True
     block_size = pso.state.config.sequential_block_size
 
-    if can_sweep(pso, at):
-        # the reduction config runs the whole loop over trees by itself
-        config: Any = at.resid_reduction_config
+    config = sweep_config(pso, at)
+    if config is not None:
+        # a kernel runs the whole loop over trees
         resid, *out = config._sweep(  # noqa: SLF001
             pso.state.resid, at, pts, used_trees
         )
@@ -1670,14 +1662,15 @@ def accept_moves_sequential_stage(
     return finish_sequential_stage(pso, resid, pertree_out, order)
 
 
-def can_sweep(pso: ParallelStageOut, at: 'SeqStageInAllTrees') -> bool:
-    """Whether the residuals reduction config can run the loop over trees itself."""
-    config: Any = at.resid_reduction_config
-    return (
-        getattr(config, 'sweep', False)
-        and default_backend() == 'gpu'
-        and config._can_sweep(pso, at)  # noqa: SLF001
-    )
+def sweep_config(
+    pso: ParallelStageOut, at: 'SeqStageInAllTrees'
+) -> CudaReduction | None:
+    """Return the config of the kernel that runs the loop over trees, if any."""
+    config = cuda_config(at.resid_reduction_config)
+    if config is not None and config.sweep and config._can_sweep(pso, at):  # noqa: SLF001
+        return config
+    else:
+        return None
 
 
 def finish_sequential_stage(

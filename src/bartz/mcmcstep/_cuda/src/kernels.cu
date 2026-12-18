@@ -1,11 +1,36 @@
-#include "histobart.cuh"
-#include "histobart_sweep.cuh"
-#include "histobart_gsweep.cuh"
-#include "histobart_data.cuh"
-#include "histobart_forest.cuh"
-#include "histobart_terms.cuh"
-#include "histobart_draws.cuh"
-#include "histobart_sparse.cuh"
+/* bartz/src/bartz/mcmcstep/_cuda/src/kernels.cu
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include "kernels.cuh"
+#include "sweep.cuh"
+#include "gsweep.cuh"
+#include "data.cuh"
+#include "forest.cuh"
+#include "terms.cuh"
+#include "draws.cuh"
+#include "sparse.cuh"
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -17,14 +42,14 @@
 #include <tuple>
 #include <utility>
 
-#include "histobart.h"
+#include "kernels.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
-namespace histobart {
+namespace bartz {
 namespace {
 
 constexpr int kThreads = 256;
@@ -34,60 +59,6 @@ constexpr size_t kSweepSmemBytes = 40 << 10;  // without opting in to more
 constexpr int kSweepScalar = 1, kSweepWide = 2;
 constexpr int64_t kSweepWideItems = 500000;
 constexpr int64_t kSweepSmallBlockItems = 8000000;
-
-// With HISTOBART_PROFILE set, the sweep and grow launchers wait for their
-// kernel and accumulate its wall time, see histobart_profile.
-double g_seconds[2] = {0.0, 0.0};
-int64_t g_calls[2] = {0, 0};
-
-bool profiling() {
-  static const bool on = std::getenv("HISTOBART_PROFILE") != nullptr;
-  return on;
-}
-
-template <class F>
-int timed(int which, cudaStream_t stream, F&& launch) {
-  if (!profiling()) return launch();
-  cudaStreamSynchronize(stream);
-  const auto t0 = std::chrono::steady_clock::now();
-  const int err = launch();
-  cudaStreamSynchronize(stream);
-  g_seconds[which] +=
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  ++g_calls[which];
-  return err;
-}
-
-// With HISTOBART_PROFILE set, every launcher waits for its kernels and
-// accumulates their wall time by name, see histobart_profile_dump.
-struct ProfEntry { double seconds = 0.0; int64_t calls = 0; };
-std::map<std::string, ProfEntry>& prof_table() {
-  static std::map<std::string, ProfEntry> t;
-  return t;
-}
-std::mutex g_prof_mutex;
-
-struct ProfScope {
-  const char* name;
-  cudaStream_t stream;
-  std::chrono::steady_clock::time_point t0;
-  ProfScope(const char* name, void* stream)
-      : name(name), stream(static_cast<cudaStream_t>(stream)) {
-    if (!profiling()) return;
-    cudaStreamSynchronize(this->stream);
-    t0 = std::chrono::steady_clock::now();
-  }
-  ~ProfScope() {
-    if (!profiling()) return;
-    cudaStreamSynchronize(stream);
-    const double dt =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::lock_guard<std::mutex> lock(g_prof_mutex);
-    ProfEntry& e = prof_table()[name];
-    e.seconds += dt;
-    ++e.calls;
-  }
-};
 
 int sm_count() {
   static int cached = 0;
@@ -252,20 +223,6 @@ int launch_sweep(cudaStream_t stream, SweepArgs a, int mode, int ipt,
   a.items_per_block = int(ipb);
   a.blocks_per_row = int((a.n + ipb - 1) / ipb);
 
-  static const bool verbose = std::getenv("HISTOBART_VERBOSE") != nullptr;
-  if (verbose) {
-    static int64_t last = -1;
-    if (last != total) {
-      last = total;
-      std::fprintf(stderr,
-                   "histobart sweep: n=%lld rows=%d trees=%d leaves=%d fused=%d "
-                   "wide=%d threads=%d smem=%zu per_sm=%d sms=%d blocks/row=%d "
-                   "items/block=%d\n",
-                   (long long)a.n, a.rows, a.trees, a.leaves, a.fused, a.wide,
-                   threads, smem, per_sm, sm_count(), a.blocks_per_row,
-                   a.items_per_block);
-    }
-  }
   sweep_kernel<IdxT, XT, Narrow><<<unsigned(a.rows) * a.blocks_per_row, threads, smem,
                        stream>>>(a);
   return int(cudaGetLastError());
@@ -329,37 +286,34 @@ int launch_grow_x(cudaStream_t s, const GrowArgs& a, int x_bytes, int ipt) {
 }
 
 }  // namespace
-}  // namespace histobart
+}  // namespace bartz
 
 extern "C" {
 
-int histobart_sum(void* stream, const float* vals, const void* idx,
+int bartz_sum(void* stream, const float* vals, const void* idx,
                   int idx_bytes, float* out, int64_t rows, int64_t n,
                   int nbins, int mode, int ipt) {
-  histobart::ProfScope prof_scope("sum", stream);
-  return histobart::dispatch<float>(static_cast<cudaStream_t>(stream), vals,
+  return bartz::dispatch<float>(static_cast<cudaStream_t>(stream), vals,
                                     idx, idx_bytes, out, nullptr, nullptr,
                                     nullptr, rows, n, nbins, mode, ipt);
 }
 
-int histobart_count(void* stream, const void* idx, int idx_bytes,
+int bartz_count(void* stream, const void* idx, int idx_bytes,
                     uint32_t* out, int64_t rows, int64_t n, int nbins,
                     int mode, int ipt) {
-  histobart::ProfScope prof_scope("count", stream);
-  return histobart::dispatch<uint32_t>(static_cast<cudaStream_t>(stream),
+  return bartz::dispatch<uint32_t>(static_cast<cudaStream_t>(stream),
                                        nullptr, idx, idx_bytes, out, nullptr,
                                        nullptr, nullptr, rows, n, nbins, mode,
                                        ipt);
 }
 
-int histobart_update_sum(void* stream, const float* resid, const void* idx,
+int bartz_update_sum(void* stream, const float* resid, const void* idx,
                          const void* idx_prev, const float* delta_prev,
                          int idx_bytes, float* resid_out, float* out,
                          int64_t rows, int64_t n, int nbins, int mode,
                          int ipt, int64_t trees, const void* t_cur,
                          const void* t_prev, int t_bytes) {
-  histobart::ProfScope prof_scope("update_sum", stream);
-  return histobart::dispatch<float>(static_cast<cudaStream_t>(stream), resid,
+  return bartz::dispatch<float>(static_cast<cudaStream_t>(stream), resid,
                                     idx, idx_bytes, out, idx_prev, delta_prev,
                                     resid_out, rows, n, nbins, mode, ipt,
                                     trees, t_cur, t_prev, t_bytes);
@@ -367,7 +321,7 @@ int histobart_update_sum(void* stream, const float* resid, const void* idx,
 
 }  // extern "C"
 
-namespace histobart {
+namespace bartz {
 namespace {
 template <class XT>
 int launch_sweep_idx(cudaStream_t s, const SweepArgs& a, int idx_bytes,
@@ -385,25 +339,24 @@ int launch_sweep_idx(cudaStream_t s, const SweepArgs& a, int idx_bytes,
   }
 }
 }  // namespace
-}  // namespace histobart
+}  // namespace bartz
 
-extern "C" int histobart_sweep(void* stream, const HistobartSweepArgs* args,
+extern "C" int bartz_sweep(void* stream, const BartzSweepArgs* args,
                                int idx_bytes, int x_bytes, int mode, int ipt,
                                int threads) {
-  histobart::ProfScope prof_scope("sweep", stream);
   cudaStream_t s = static_cast<cudaStream_t>(stream);
-  return histobart::timed(0, s, [&] {
-    using namespace histobart;
+  {
+    using namespace bartz;
     switch (args->fused ? x_bytes : 1) {
       case 1: return launch_sweep_idx<uint8_t>(s, *args, idx_bytes, mode, ipt, threads);
       case 2: return launch_sweep_idx<uint16_t>(s, *args, idx_bytes, mode, ipt, threads);
       case 4: return launch_sweep_idx<uint32_t>(s, *args, idx_bytes, mode, ipt, threads);
       default: return -1;
     }
-  });
+  }
 }
 
-namespace histobart {
+namespace bartz {
 namespace {
 
 template <class IdxT, class RT, class WT, int KC, int WM>
@@ -499,29 +452,28 @@ int launch_gsweep_idx(cudaStream_t s, const GSweepArgs& a, int rb, int wb,
 }
 
 }  // namespace
-}  // namespace histobart
+}  // namespace bartz
 
-extern "C" int histobart_gsweep(void* stream, const HistobartGSweepArgs* args,
+extern "C" int bartz_gsweep(void* stream, const BartzGSweepArgs* args,
                                 int idx_bytes, int resid_bytes, int w_bytes,
                                 int ipt, int threads) {
-  histobart::ProfScope prof_scope("gsweep", stream);
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (!args->wmode) w_bytes = 4;
-  return histobart::timed(0, s, [&] {
-    using namespace histobart;
+  {
+    using namespace bartz;
     switch (idx_bytes) {
       case 1: return launch_gsweep_idx<uint8_t>(s, *args, resid_bytes, w_bytes, ipt, threads);
       case 2: return launch_gsweep_idx<uint16_t>(s, *args, resid_bytes, w_bytes, ipt, threads);
       case 4: return launch_gsweep_idx<uint32_t>(s, *args, resid_bytes, w_bytes, ipt, threads);
       default: return -1;
     }
-  });
+  }
 }
 
-namespace histobart {
+namespace bartz {
 namespace {
 
-// What the kernels of a sharded sweep talk through, see histobart_box.cuh.
+// What the kernels of a sharded sweep talk through, see box.cuh.
 struct Box {
   float* mem = nullptr;  // host: the flags, then the inbox shared without peer access
   size_t bytes = 0, flag_bytes = 0;
@@ -540,9 +492,9 @@ std::map<BoxKey, Box*> box_pending;         // waiting for devices to arrive
 std::multimap<size_t, Box*> box_pool;       // free
 
 // Whether the devices can write to the memory of each other; else, or with
-// HISTOBART_NO_PEER set (for testing), they talk through host memory.
+// BARTZ_CUDA_NO_PEER set (for testing), they talk through host memory.
 bool box_peers(const Box* box, int ndev) {
-  if (std::getenv("HISTOBART_NO_PEER")) return false;
+  if (std::getenv("BARTZ_CUDA_NO_PEER")) return false;
   for (int i = 0; i < ndev; ++i)
     for (int j = 0; j < ndev; ++j) {
       int can = 0;
@@ -638,13 +590,13 @@ void box_release(Box* box, int ndev) {
 }
 
 }  // namespace
-}  // namespace histobart
+}  // namespace bartz
 
-namespace histobart {
+namespace bartz {
 namespace {
 
 // Run `launch(args)` on one of the devices of a sharded sweep, see
-// histobart_gsweep_shard.
+// bartz_gsweep_shard.
 template <class Args, class Launch>
 int run_sharded(cudaStream_t s, const Args& args, int size, int ndev,
                 const int32_t* dev, const uint32_t* key, Launch launch) {
@@ -695,34 +647,32 @@ int run_sharded(cudaStream_t s, const Args& args, int size, int ndev,
 }
 
 }  // namespace
-}  // namespace histobart
+}  // namespace bartz
 
-extern "C" int histobart_gsweep_shard(void* stream, const HistobartGSweepArgs* args,
+extern "C" int bartz_gsweep_shard(void* stream, const BartzGSweepArgs* args,
                                       int idx_bytes, int resid_bytes, int w_bytes,
                                       int ipt, int threads, int ndev,
                                       const int32_t* dev, const uint32_t* key) {
-  histobart::ProfScope prof_scope("gsweep_shard", stream);
-  return histobart::run_sharded(
+  return bartz::run_sharded(
       static_cast<cudaStream_t>(stream), *args, args->leaves * args->k, ndev, dev, key,
-      [&](const HistobartGSweepArgs& a) {
-        return histobart_gsweep(stream, &a, idx_bytes, resid_bytes, w_bytes, ipt, threads);
+      [&](const BartzGSweepArgs& a) {
+        return bartz_gsweep(stream, &a, idx_bytes, resid_bytes, w_bytes, ipt, threads);
       });
 }
 
-extern "C" int histobart_sweep_shard(void* stream, const HistobartSweepArgs* args,
+extern "C" int bartz_sweep_shard(void* stream, const BartzSweepArgs* args,
                                      int idx_bytes, int mode, int ipt, int threads,
                                      int ndev, const int32_t* dev,
                                      const uint32_t* key) {
-  histobart::ProfScope prof_scope("sweep_shard", stream);
   if (args->fused) return -5;
-  return histobart::run_sharded(
+  return bartz::run_sharded(
       static_cast<cudaStream_t>(stream), *args, args->leaves, ndev, dev, key,
-      [&](const HistobartSweepArgs& a) {
-        return histobart_sweep(stream, &a, idx_bytes, 1, mode, ipt, threads);
+      [&](const BartzSweepArgs& a) {
+        return bartz_sweep(stream, &a, idx_bytes, 1, mode, ipt, threads);
       });
 }
 
-namespace histobart {
+namespace bartz {
 namespace {
 
 constexpr int kDataThreads = 256;
@@ -736,12 +686,11 @@ void data_grid(A& a) {
 }
 
 }  // namespace
-}  // namespace histobart
+}  // namespace bartz
 
-extern "C" int histobart_pre(void* stream, const HistobartDataArgs* args,
+extern "C" int bartz_pre(void* stream, const BartzDataArgs* args,
                              int resid_bytes) {
-  histobart::ProfScope prof_scope("pre", stream);
-  using namespace histobart;
+  using namespace bartz;
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   DataArgs a = *args;
   cudaError_t err =
@@ -759,10 +708,9 @@ extern "C" int histobart_pre(void* stream, const HistobartDataArgs* args,
   return int(cudaGetLastError());
 }
 
-extern "C" int histobart_cov(void* stream, const HistobartCovArgs* args,
+extern "C" int bartz_cov(void* stream, const BartzCovArgs* args,
                              int resid_bytes) {
-  histobart::ProfScope prof_scope("cov", stream);
-  using namespace histobart;
+  using namespace bartz;
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   CovArgs a = *args;
   const size_t size = size_t(a.rows) * a.k * (a.full ? a.k : 1);
@@ -780,15 +728,14 @@ extern "C" int histobart_cov(void* stream, const HistobartCovArgs* args,
   return int(cudaGetLastError());
 }
 
-extern "C" int histobart_propose(void* stream, const HistobartProposeArgs* args) {
-  histobart::ProfScope prof_scope("propose", stream);
-  using namespace histobart;
+extern "C" int bartz_propose(void* stream, const BartzProposeArgs* args) {
+  using namespace bartz;
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   const int64_t total = int64_t(args->rows) * args->trees;
   if (total == 0) return 0;
   if (args->leaves > (int64_t(1) << (kMaxDepth - 1))) return -4;
   const size_t bytes = size_t(total) * args->leaves * args->var_bytes;
-  if (int e = histobart_copy(stream, args->var_out, args->var_tree, bytes)) return e;
+  if (int e = bartz_copy(stream, args->var_out, args->var_tree, bytes)) return e;
   const int threads = 128;
   if (args->log_s) {
     const int64_t items = int64_t(args->rows) * args->trows;
@@ -798,11 +745,10 @@ extern "C" int histobart_propose(void* stream, const HistobartProposeArgs* args)
   return int(cudaGetLastError());
 }
 
-extern "C" int histobart_terms(void* stream, const HistobartTermsArgs* args) {
-  histobart::ProfScope prof_scope("terms", stream);
-  using namespace histobart;
+extern "C" int bartz_terms(void* stream, const BartzTermsArgs* args) {
+  using namespace bartz;
   cudaStream_t s = static_cast<cudaStream_t>(stream);
-  const HistobartTermsArgs& a = *args;
+  const BartzTermsArgs& a = *args;
   const int64_t total = int64_t(a.rows) * a.trees;
   if (total == 0) return 0;
   const int threads = 128;
@@ -821,7 +767,7 @@ extern "C" int histobart_terms(void* stream, const HistobartTermsArgs* args) {
       std::swap(cur, other);
     }
     if (cur != a.order) {
-      if (int e = histobart_copy(stream, a.order, cur, sizeof(uint32_t) * total)) return e;
+      if (int e = bartz_copy(stream, a.order, cur, sizeof(uint32_t) * total)) return e;
     }
   }
   order_pos_kernel<<<blocks, threads, 0, s>>>(a.order, a.scratch, a.rows, a.trees);
@@ -833,9 +779,8 @@ extern "C" int histobart_terms(void* stream, const HistobartTermsArgs* args) {
   return int(cudaGetLastError());
 }
 
-extern "C" int histobart_finish(void* stream, const HistobartFinishArgs* args) {
-  histobart::ProfScope prof_scope("finish", stream);
-  using namespace histobart;
+extern "C" int bartz_finish(void* stream, const BartzFinishArgs* args) {
+  using namespace bartz;
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   const int64_t total = int64_t(args->rows) * args->trees;
   if (total == 0) return 0;
@@ -845,9 +790,8 @@ extern "C" int histobart_finish(void* stream, const HistobartFinishArgs* args) {
   return int(cudaGetLastError());
 }
 
-extern "C" int histobart_wishart(void* stream, const HistobartWishartArgs* args) {
-  histobart::ProfScope prof_scope("wishart", stream);
-  using namespace histobart;
+extern "C" int bartz_wishart(void* stream, const BartzWishartArgs* args) {
+  using namespace bartz;
   if (args->rows == 0) return 0;
   const int threads = 32;
   wishart_kernel<<<unsigned((args->rows + threads - 1) / threads), threads, 0,
@@ -855,10 +799,9 @@ extern "C" int histobart_wishart(void* stream, const HistobartWishartArgs* args)
   return int(cudaGetLastError());
 }
 
-extern "C" int histobart_sparse(void* stream, const HistobartSparseArgs* args) {
-  histobart::ProfScope prof_scope("sparse", stream);
-  using namespace histobart;
-  const HistobartSparseArgs& a = *args;
+extern "C" int bartz_sparse(void* stream, const BartzSparseArgs* args) {
+  using namespace bartz;
+  const BartzSparseArgs& a = *args;
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (a.rows == 0 || a.p == 0) return 0;
   if (a.num_top > 32) return -4;
@@ -877,9 +820,8 @@ extern "C" int histobart_sparse(void* stream, const HistobartSparseArgs* args) {
   return int(cudaGetLastError());
 }
 
-extern "C" int histobart_scatter(void* stream, const HistobartScatterArgs* args) {
-  histobart::ProfScope prof_scope("scatter", stream);
-  using namespace histobart;
+extern "C" int bartz_scatter(void* stream, const BartzScatterArgs* args) {
+  using namespace bartz;
   const int64_t items = int64_t(args->rows) * (args->k * args->k + 1);
   if (items == 0) return 0;
   const int threads = 32;
@@ -888,40 +830,21 @@ extern "C" int histobart_scatter(void* stream, const HistobartScatterArgs* args)
   return int(cudaGetLastError());
 }
 
-extern "C" void histobart_profile(double* seconds, int64_t* calls, int reset) {
-  for (int k = 0; k < 2; ++k) {
-    seconds[k] = histobart::g_seconds[k];
-    calls[k] = histobart::g_calls[k];
-    if (reset) histobart::g_seconds[k] = 0.0, histobart::g_calls[k] = 0;
+extern "C" int bartz_grow(void* stream, const BartzGrowArgs* args, int idx_bytes,
+                   int x_bytes, int ipt) {
+  auto s = static_cast<cudaStream_t>(stream);
+  {
+    switch (idx_bytes) {
+      case 1: return bartz::launch_grow_x<uint8_t>(s, *args, x_bytes, ipt);
+      case 2: return bartz::launch_grow_x<uint16_t>(s, *args, x_bytes, ipt);
+      case 4: return bartz::launch_grow_x<uint32_t>(s, *args, x_bytes, ipt);
+    }
+    return -1;
   }
 }
 
-extern "C" int histobart_grow(void* stream, const HistobartGrowArgs* args, int idx_bytes,
-                   int x_bytes, int ipt) {
-  histobart::ProfScope prof_scope("grow", stream);
-  auto s = static_cast<cudaStream_t>(stream);
-  return histobart::timed(1, s, [&] {
-    switch (idx_bytes) {
-      case 1: return histobart::launch_grow_x<uint8_t>(s, *args, x_bytes, ipt);
-      case 2: return histobart::launch_grow_x<uint16_t>(s, *args, x_bytes, ipt);
-      case 4: return histobart::launch_grow_x<uint32_t>(s, *args, x_bytes, ipt);
-    }
-    return -1;
-  });
-}
-
-extern "C" int histobart_copy(void* stream, void* dst, const void* src, size_t bytes) {
-  histobart::ProfScope prof_scope("copy", stream);
+extern "C" int bartz_copy(void* stream, void* dst, const void* src, size_t bytes) {
   if (dst == src || !bytes) return 0;
   return int(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice,
                              static_cast<cudaStream_t>(stream)));
-}
-
-// Print to stderr the time per launcher accumulated under HISTOBART_PROFILE.
-extern "C" void histobart_profile_dump(int reset) {
-  std::lock_guard<std::mutex> lock(histobart::g_prof_mutex);
-  for (const auto& [name, e] : histobart::prof_table())
-    std::fprintf(stderr, "HBPROF %s calls=%lld ms_per_call=%.4f\n", name.c_str(),
-                 (long long)e.calls, e.calls ? 1e3 * e.seconds / e.calls : 0.0);
-  if (reset) histobart::prof_table().clear();
 }

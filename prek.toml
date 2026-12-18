@@ -4,8 +4,7 @@
 # `make update-non-python-deps`
 
 minimum_prek_version = "0.5.3"
-# contrib/ holds optional add-ons that do not follow the library conventions
-exclude = '^(\.asv/results/.+\.json|contrib/.*)$'
+exclude = '^\.asv/results/.+\.json$'
 default_stages = ["pre-commit"]
 default_install_hook_types = ["pre-commit", "commit-msg", "pre-merge-commit"]
 

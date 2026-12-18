@@ -1,4 +1,29 @@
-// histobart sweep: the acceptance of the moves and the sampling of the
+/* bartz/src/bartz/mcmcstep/_cuda/src/sweep.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// Sweep: the acceptance of the moves and the sampling of the
 // leaves of a BART MCMC step (bartz's loop over trees) as one persistent
 // kernel, with a single pass over the data per tree.
 //
@@ -28,26 +53,26 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
-#include "histobart_box.cuh"
-#include "histobart_grow.cuh"
+#include "kernels.h"
+#include "box.cuh"
+#include "grow.cuh"
 
-namespace histobart {
+namespace bartz {
 
-using SweepArgs = ::HistobartSweepArgs;
+using SweepArgs = ::BartzSweepArgs;
 
 constexpr int kSweepCols = 32;   // histogram columns, at most one per warp lane
 constexpr int kSweepUnroll = 8;  // loads in flight per thread
 
-// terms of a tree, see HistobartSweepArgs::tree_terms
+// terms of a tree, see BartzSweepArgs::tree_terms
 enum TreeTerm : int {
   kLogSqrt, kLogTransPrior, kLogU, kGrow, kAllowed, kLkvL, kLkvR, kLkvT,
   kGatherL, kGatherR, kSetL, kSetR, kOffL, kOffR, kMeanFactorT, kCenteredT,
   kTreeTerms
 };
-// terms of a leaf, see HistobartSweepArgs::leaf_terms
+// terms of a leaf, see BartzSweepArgs::leaf_terms
 enum LeafTerm : int { kOff, kMeanFactor, kCentered, kPrevLeaf, kLeafTerms };
-// fused mode, see HistobartSweepArgs::tree_terms, leaf_terms and move_terms
+// fused mode, see BartzSweepArgs::tree_terms, leaf_terms and move_terms
 enum FusedTreeTerm : int {
   kFRatio, kFLogU, kFZParent, kFCountL, kFCountR, kFPrevL, kFPrevR
 };
@@ -61,8 +86,8 @@ enum MoveFlag : int {
   kFlagPrune = 1, kFlagGrow = 2, kFlagAllowed = 4, kFlagAffL = 8,
   kFlagAffR = 16, kFlagAffT = 32
 };
-constexpr int kSweepFlags = 8;  // see HistobartSweepArgs::flags_out
-constexpr int kSweepUnits = 8;  // see HistobartSweepArgs::units
+constexpr int kSweepFlags = 8;  // see BartzSweepArgs::flags_out
+constexpr int kSweepUnits = 8;  // see BartzSweepArgs::units
 
 // Eight consecutive one-byte values, from the aligned words they span.
 __device__ __forceinline__ uint64_t load_leaves8(const uint8_t* p) {
@@ -363,11 +388,11 @@ __global__ void sweep_kernel(SweepArgs a) {
     const bool moving = m.prune || m.grow;
 
     // ---- pass over the data: move, pending update, reduction by leaf
-    if (!(a.debug & 1)) {
+    {
       unsigned cb = 0, count = 0;
       float cv = 0.0f;
       auto acc = [&](unsigned b, float v) {
-        if (b == cb || (a.debug & 8)) {
+        if (b == cb) {
           cv += v;
         } else {
           if (cv != 0.0f && cb < unsigned(L)) atomicAdd(&hist[(cb << cshift) + col], cv);
@@ -406,7 +431,7 @@ __global__ void sweep_kernel(SweepArgs a) {
       }
       // each warp sums the columns of its leaves, clearing them for the
       // next tree
-      if (!(a.debug & 16)) {
+      {
         for (int b = warp; b < L; b += warps) {
           float h = 0.0f;
           if (lane < C) {
@@ -423,15 +448,13 @@ __global__ void sweep_kernel(SweepArgs a) {
             if (ssum[b] != 0.0f) atomicAdd(&gsum[b], ssum[b]);
         }
       }
-    } else if (!shared) {
-      for (int b = tid; b < L; b += T) ssum[b] = 0.0f;
     }
 
     // ---- barrier: every block of the row has merged its histogram. A spin
     // on a per-tree arrival counter, independent across rows; a row of one
     // block keeps its sums in shared memory and needs none.
     __syncthreads();
-    if (shared && !(a.debug & 2)) {
+    if (shared) {
       if (tid == 0) {
         __threadfence();
         const int before = atomicAdd(&a.arrive[bt], 1);
@@ -447,7 +470,6 @@ __global__ void sweep_kernel(SweepArgs a) {
       box_exchange(a.box + int64_t(row) * a.box_stride, a.inbox, a.relay,
                    int64_t(row) * 2 * a.ndev * L, a.ndev, a.dev, t,
                    shared ? gsum : ssum, ssum, L, writer);
-    if (a.debug & 4) { prev = cur; continue; }
 
     // ---- per-tree math, evaluated identically by every block
     const float* sums = shared && a.ndev <= 1 ? gsum : ssum;
@@ -581,7 +603,7 @@ __global__ void sweep_kernel(SweepArgs a) {
 
   // ---- last tree's update
   NoMove same;
-  if (a.trees > 0 && !(a.debug & 1)) {
+  if (a.trees > 0) {
     sweep_pass_any<IdxT, true, false>(wide, resid, resid, prev, prev, sdelta,
                                       begin, end, T, tid, extra, same,
                                       [](unsigned, float) {});
@@ -591,4 +613,4 @@ __global__ void sweep_kernel(SweepArgs a) {
   }
 }
 
-}  // namespace histobart
+}  // namespace bartz

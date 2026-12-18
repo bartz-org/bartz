@@ -304,7 +304,7 @@ def simple_init(  # noqa: C901, PLR0915
             kw['leaf_prior_cov_inv'] = leaf_prior_cov_inv
         if leaf_param is None:
             # WORKAROUND(bartz<0.8.0): pre-0.8.0 used sigma_mu2
-            kw['sigma_mu2'] = 1 / kw.pop('leaf_prior_cov_inv')
+            kw['sigma_mu2'] = jnp.reciprocal(kw.pop('leaf_prior_cov_inv'))
     if 'min_points_per_decision_node' not in sig.parameters:
         # WORKAROUND(bartz<0.7.0): use min_points_per_leaf instead
         kw.pop('min_points_per_decision_node')

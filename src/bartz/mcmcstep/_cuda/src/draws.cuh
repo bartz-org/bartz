@@ -1,4 +1,29 @@
-// histobart: the draws of precision matrices from their conjugate
+/* bartz/src/bartz/mcmcstep/_cuda/src/draws.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// The draws of precision matrices from their conjugate
 // posteriors (bartz's sample_wishart_posterior with its loggamma), and the
 // scatter of the leaves they condition on. A thread per chain or per entry.
 #pragma once
@@ -6,14 +31,14 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
-#include "histobart_rng.cuh"
-#include "histobart_terms.cuh"
+#include "kernels.h"
+#include "rng.cuh"
+#include "terms.cuh"
 
-namespace histobart {
+namespace bartz {
 
-using WishartArgs = ::HistobartWishartArgs;
-using ScatterArgs = ::HistobartScatterArgs;
+using WishartArgs = ::BartzWishartArgs;
+using ScatterArgs = ::BartzScatterArgs;
 
 constexpr int kBoosts = 4;  // n_uniforms of bartz's loggamma
 
@@ -151,4 +176,4 @@ __global__ void scatter_kernel(ScatterArgs a) {
   }
 }
 
-}  // namespace histobart
+}  // namespace bartz

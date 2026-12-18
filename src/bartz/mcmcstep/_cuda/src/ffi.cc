@@ -1,8 +1,33 @@
-// XLA FFI handlers exposing the histobart kernels to JAX.
+/* bartz/src/bartz/mcmcstep/_cuda/src/ffi.cc
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// XLA FFI handlers exposing the bartz CUDA kernels to JAX.
 #include <cstdint>
 #include <string>
 
-#include "histobart.h"
+#include "kernels.h"
 #include "xla/ffi/api/ffi.h"
 
 namespace ffi = xla::ffi;
@@ -28,9 +53,9 @@ void SplitDims(const Dims& dims, int64_t* rows, int64_t* n) {
 
 ffi::Error Check(int status, int idx_bytes) {
   if (!idx_bytes)
-    return ffi::Error::InvalidArgument("histobart: indices must be u8/u16/u32");
+    return ffi::Error::InvalidArgument("bartz: indices must be u8/u16/u32");
   if (status)
-    return ffi::Error::Internal("histobart: CUDA error " + std::to_string(status));
+    return ffi::Error::Internal("bartz: CUDA error " + std::to_string(status));
   return ffi::Error::Success();
 }
 
@@ -42,7 +67,7 @@ ffi::Error SumImpl(Stream stream, int32_t mode, int32_t ipt,
   const int nbins = int(out->dimensions().back());
   const int ib = IndexBytes(idx.element_type());
   if (!ib) return Check(0, ib);
-  return Check(histobart_sum(stream, vals.typed_data(), idx.untyped_data(), ib,
+  return Check(bartz_sum(stream, vals.typed_data(), idx.untyped_data(), ib,
                              out->typed_data(), rows, n, nbins, mode, ipt), ib);
 }
 
@@ -53,7 +78,7 @@ ffi::Error CountImpl(Stream stream, int32_t mode, int32_t ipt,
   const int nbins = int(out->dimensions().back());
   const int ib = IndexBytes(idx.element_type());
   if (!ib) return Check(0, ib);
-  return Check(histobart_count(stream, idx.untyped_data(), ib,
+  return Check(bartz_count(stream, idx.untyped_data(), ib,
                                out->typed_data(), rows, n, nbins, mode, ipt), ib);
 }
 
@@ -74,7 +99,7 @@ ffi::Error UpdateSumImpl(Stream stream, int32_t mode, int32_t ipt,
       idims.size() < 2)
     return Check(0, 0);
   const int64_t trees = idims[idims.size() - 2];
-  return Check(histobart_update_sum(stream, resid.typed_data(),
+  return Check(bartz_update_sum(stream, resid.typed_data(),
                                     idx.untyped_data(), idx.untyped_data(),
                                     delta_prev.typed_data(), ib,
                                     resid_out->typed_data(), out->typed_data(),
@@ -100,7 +125,7 @@ ffi::Error SweepImpl(Stream stream, int32_t mode, int32_t ipt,
   const auto ld = leaf_terms.dimensions();
   const int ib = IndexBytes(idx.element_type());
   if (!ib || ld.size() < 3) return Check(0, 0);
-  HistobartSweepArgs a = {};
+  BartzSweepArgs a = {};
   a.n = n;
   a.rows = int(rows);
   a.trees = int(ld[ld.size() - 3]);
@@ -117,7 +142,7 @@ ffi::Error SweepImpl(Stream stream, int32_t mode, int32_t ipt,
   a.flags_out = flags_out->typed_data();
   a.sums = sums->typed_data();
   a.arrive = arrive->typed_data();
-  return Check(histobart_sweep(stream, &a, ib, 1, mode, ipt, threads), ib);
+  return Check(bartz_sweep(stream, &a, ib, 1, mode, ipt, threads), ib);
 }
 
 // SweepImpl on one of the `ndev` devices the data is sharded across, see
@@ -141,7 +166,7 @@ ffi::Error SweepShardImpl(Stream stream, int32_t mode, int32_t ipt,
   const int ib = IndexBytes(idx.element_type());
   if (!ib || ld.size() < 3 || key.element_count() < 2 || dev.element_count() < 1)
     return Check(0, 0);
-  HistobartSweepArgs a = {};
+  BartzSweepArgs a = {};
   a.n = n;
   a.rows = int(rows);
   a.trees = int(ld[ld.size() - 3]);
@@ -158,7 +183,7 @@ ffi::Error SweepShardImpl(Stream stream, int32_t mode, int32_t ipt,
   a.flags_out = flags_out->typed_data();
   a.sums = sums->typed_data();
   a.arrive = arrive->typed_data();
-  return Check(histobart_sweep_shard(stream, &a, ib, mode, ipt, threads, ndev,
+  return Check(bartz_sweep_shard(stream, &a, ib, mode, ipt, threads, ndev,
                                      dev.typed_data(), key.typed_data()),
                ib);
 }
@@ -174,7 +199,7 @@ ffi::Error GrowImpl(Stream stream, int32_t ipt, ffi::AnyBuffer idx,
   const int ib = IndexBytes(idx.element_type());
   const int xb = IndexBytes(x.element_type());
   if (!ib || !xb || id.size() < 2 || xd.size() < 2) return Check(0, 0);
-  HistobartGrowArgs a = {};
+  BartzGrowArgs a = {};
   a.n = id[id.size() - 1];
   a.trees = int(id[id.size() - 2]);
   a.rows = 1;
@@ -187,9 +212,9 @@ ffi::Error GrowImpl(Stream stream, int32_t ipt, ffi::AnyBuffer idx,
   a.terms = terms.typed_data();
   a.count = count->typed_data();
   const size_t bytes = size_t(a.rows) * a.trees * a.n * ib;
-  if (int e = histobart_copy(stream, a.idx, idx.untyped_data(), bytes))
+  if (int e = bartz_copy(stream, a.idx, idx.untyped_data(), bytes))
     return Check(e, ib);
-  return Check(histobart_grow(stream, &a, ib, xb, ipt), ib);
+  return Check(bartz_grow(stream, &a, ib, xb, ipt), ib);
 }
 
 // The fused step: idx [..., trees, n] is updated in place, x is [..., p, n]
@@ -217,7 +242,7 @@ ffi::Error StepImpl(Stream stream, int32_t mode, int32_t ipt, int32_t threads,
   const int ib = IndexBytes(idx.element_type());
   const int xb = IndexBytes(x.element_type());
   if (!ib || !xb || ld.size() < 3 || xd.size() < 2) return Check(0, 0);
-  HistobartSweepArgs a = {};
+  BartzSweepArgs a = {};
   a.n = n;
   a.rows = int(rows);
   a.trees = int(ld[ld.size() - 3]);
@@ -243,9 +268,9 @@ ffi::Error StepImpl(Stream stream, int32_t mode, int32_t ipt, int32_t threads,
   a.arrive = arrive->typed_data();
   a.gcount = gcount->typed_data();
   const size_t bytes = size_t(rows) * a.trees * n * ib;
-  if (int e = histobart_copy(stream, a.idx, idx.untyped_data(), bytes))
+  if (int e = bartz_copy(stream, a.idx, idx.untyped_data(), bytes))
     return Check(e, ib);
-  return Check(histobart_sweep(stream, &a, ib, xb, mode, ipt, threads), ib);
+  return Check(bartz_sweep(stream, &a, ib, xb, mode, ipt, threads), ib);
 }
 
 int FloatBytes(ffi::DataType t) {
@@ -284,7 +309,7 @@ ffi::Error GrowWImpl(Stream stream, int32_t ipt, ffi::AnyBuffer idx,
   const int wb = FloatBytes(w.element_type());
   if (!ib || !xb || !wb || id.size() < 2 || xd.size() < 2 || wd.size() < 2)
     return Check(0, 0);
-  HistobartGrowArgs a = {};
+  BartzGrowArgs a = {};
   a.n = id[id.size() - 1];
   a.trees = int(id[id.size() - 2]);
   a.rows = int(LeadingRows(id, 2));
@@ -300,9 +325,9 @@ ffi::Error GrowWImpl(Stream stream, int32_t ipt, ffi::AnyBuffer idx,
   a.w_f16 = wb == 2;
   a.psum = psum->typed_data();
   const size_t bytes = size_t(a.rows) * a.trees * a.n * ib;
-  if (int e = histobart_copy(stream, a.idx, idx.untyped_data(), bytes))
+  if (int e = bartz_copy(stream, a.idx, idx.untyped_data(), bytes))
     return Check(e, ib);
-  return Check(histobart_grow(stream, &a, ib, xb, ipt), ib);
+  return Check(bartz_grow(stream, &a, ib, xb, ipt), ib);
 }
 
 // The general sweep: resid is [..., n] or (mv) [..., k, n], idx [..., trees,
@@ -331,7 +356,7 @@ ffi::Error GSweepImpl(Stream stream, int32_t ipt, int32_t threads, int32_t k,
   if (!ib || !rb || !wb || ld.size() < 3 || rd.size() < rtrail ||
       wd.size() < wtrail || resid_out->element_type() != resid.element_type())
     return Check(0, 0);
-  HistobartGSweepArgs a = {};
+  BartzGSweepArgs a = {};
   a.n = rd[rd.size() - 1];
   a.rows = int(LeadingRows(ld, 3));
   a.trees = int(ld[ld.size() - 3]);
@@ -355,7 +380,7 @@ ffi::Error GSweepImpl(Stream stream, int32_t ipt, int32_t threads, int32_t k,
   a.sums = sums->typed_data();
   a.arrive = arrive->typed_data();
   if (LeadingRows(rd, rtrail) != a.rows) return Check(-3, ib);
-  return Check(histobart_gsweep(stream, &a, ib, rb, wb, ipt, threads), ib);
+  return Check(bartz_gsweep(stream, &a, ib, rb, wb, ipt, threads), ib);
 }
 
 // GSweepImpl on one of the `ndev` devices the data is sharded across; dev is
@@ -387,7 +412,7 @@ ffi::Error GSweepShardImpl(Stream stream, int32_t ipt, int32_t threads,
       wd.size() < wtrail || resid_out->element_type() != resid.element_type() ||
       key.element_count() < 2 || dev.element_count() < 1)
     return Check(0, 0);
-  HistobartGSweepArgs a = {};
+  BartzGSweepArgs a = {};
   a.n = rd[rd.size() - 1];
   a.rows = int(LeadingRows(ld, 3));
   a.trees = int(ld[ld.size() - 3]);
@@ -411,7 +436,7 @@ ffi::Error GSweepShardImpl(Stream stream, int32_t ipt, int32_t threads,
   a.sums = sums->typed_data();
   a.arrive = arrive->typed_data();
   if (LeadingRows(rd, rtrail) != a.rows) return Check(-3, ib);
-  return Check(histobart_gsweep_shard(stream, &a, ib, rb, wb, ipt, threads, ndev,
+  return Check(bartz_gsweep_shard(stream, &a, ib, rb, wb, ipt, threads, ndev,
                                       dev.typed_data(), key.typed_data()),
                ib);
 }
@@ -424,7 +449,7 @@ ffi::Error MsImpl(Stream stream, int32_t k, int32_t inv_comps,
   const int rb = FloatBytes(resid.element_type());
   const int vb = FloatBytes(inv.element_type());
   if (!rb || !vb || rd.size() < 1) return Check(0, 0);
-  HistobartDataArgs a = {};
+  BartzDataArgs a = {};
   a.n = rd[rd.size() - 1];
   a.rows = int(LeadingRows(par.dimensions(), 1));
   a.k = k;
@@ -436,7 +461,7 @@ ffi::Error MsImpl(Stream stream, int32_t k, int32_t inv_comps,
   a.inv_rows = inv_comps ? int(Elements(inv.dimensions()) / (size_t(inv_comps) * a.n)) : 1;
   a.par = par.typed_data();
   a.ms = ms->typed_data();
-  return Check(histobart_pre(stream, &a, rb), 1);
+  return Check(bartz_pre(stream, &a, rb), 1);
 }
 
 ffi::Error ZImpl(Stream stream, int32_t k, int32_t inv_comps, int32_t err_comps,
@@ -453,7 +478,7 @@ ffi::Error ZImpl(Stream stream, int32_t k, int32_t inv_comps, int32_t err_comps,
   if (!rb || !vb || rd.size() < 1 ||
       resid_out->element_type() != resid.element_type())
     return Check(0, 0);
-  HistobartDataArgs a = {};
+  BartzDataArgs a = {};
   a.n = rd[rd.size() - 1];
   a.rows = int(LeadingRows(par.dimensions(), 1));
   a.k = k;
@@ -476,7 +501,7 @@ ffi::Error ZImpl(Stream stream, int32_t k, int32_t inv_comps, int32_t err_comps,
   a.par = par.typed_data();
   a.key = key.typed_data();
   a.ms = ms->typed_data();
-  return Check(histobart_pre(stream, &a, rb), 1);
+  return Check(bartz_pre(stream, &a, rb), 1);
 }
 
 ffi::Error CovImpl(Stream stream, int32_t k, int32_t full, int32_t inv_comps,
@@ -486,7 +511,7 @@ ffi::Error CovImpl(Stream stream, int32_t k, int32_t full, int32_t inv_comps,
   const int rb = FloatBytes(resid.element_type());
   const int vb = FloatBytes(inv.element_type());
   if (!rb || !vb || rd.size() < 1) return Check(0, 0);
-  HistobartCovArgs a = {};
+  BartzCovArgs a = {};
   a.n = rd[rd.size() - 1];
   int64_t total = 1;
   for (auto d : rd) total *= d;
@@ -499,7 +524,7 @@ ffi::Error CovImpl(Stream stream, int32_t k, int32_t full, int32_t inv_comps,
   a.inv = inv.untyped_data();
   a.inv_rows = inv_comps ? int(Elements(inv.dimensions()) / (size_t(inv_comps) * a.n)) : 1;
   a.out = out->typed_data();
-  return Check(histobart_cov(stream, &a, rb), 1);
+  return Check(bartz_cov(stream, &a, rb), 1);
 }
 
 // var_tree, split_tree, affluence [..., trees, leaves]; used [...]; key [..., 2].
@@ -517,7 +542,7 @@ ffi::Error ProposeImpl(Stream stream, int32_t q, int32_t whole_key, int32_t spar
                        ffi::Buffer<ffi::F32> log_s,
                        ffi::ResultBuffer<ffi::F32> table) {
   const auto vd = var_tree.dimensions();
-  HistobartProposeArgs a = {};
+  BartzProposeArgs a = {};
   if (sparse) {
     a.log_s = log_s.typed_data();
     a.table = table->typed_data();
@@ -564,10 +589,10 @@ ffi::Error ProposeImpl(Stream stream, int32_t q, int32_t whole_key, int32_t spar
   a.move_node = move_node.typed_data();
   a.gterms = gterms->typed_data();
   if (to_prune.element_type() != ffi::PRED) return Check(0, 0);
-  return Check(histobart_propose(stream, &a), 1);
+  return Check(bartz_propose(stream, &a), 1);
 }
 
-// var_tree, split_tree [..., trees, leaves]; see HistobartSparseArgs.
+// var_tree, split_tree [..., trees, leaves]; see BartzSparseArgs.
 ffi::Error SparseImpl(Stream stream, int32_t augment, int32_t has_theta,
                       int32_t num_grid, ffi::AnyBuffer var_tree,
                       ffi::AnyBuffer split_tree, ffi::AnyBuffer max_split,
@@ -582,7 +607,7 @@ ffi::Error SparseImpl(Stream stream, int32_t augment, int32_t has_theta,
                       ffi::ResultBuffer<ffi::F32> twork,
                       ffi::ResultBuffer<ffi::F32> gwork) {
   const auto vd = var_tree.dimensions();
-  HistobartSparseArgs a = {};
+  BartzSparseArgs a = {};
   a.var_bytes = IndexBytes(var_tree.element_type());
   a.split_bytes = IndexBytes(split_tree.element_type());
   a.max_split_bytes = IndexBytes(max_split.element_type());
@@ -623,11 +648,11 @@ ffi::Error SparseImpl(Stream stream, int32_t augment, int32_t has_theta,
       int(swork->dimensions().back()) != 34 || int(par.dimensions().back()) != 4 ||
       int64_t(LeadingRows(key.dimensions(), 1)) != a.rows)
     return Check(-3, 1);
-  return Check(histobart_sparse(stream, &a), 1);
+  return Check(bartz_sparse(stream, &a), 1);
 }
 
 // imoves [..., trees, 13] and leaf_terms [..., trees, leaves, lt] give the
-// sizes; see HistobartTermsArgs for the operands.
+// sizes; see BartzTermsArgs for the operands.
 ffi::Error TermsImpl(
     Stream stream, int32_t k, int32_t mv, int32_t het, int32_t has_w,
     int32_t comps, int32_t has_count, int32_t one_bin, int32_t has_mdn,
@@ -654,7 +679,7 @@ ffi::Error TermsImpl(
   const int lb = FloatBytes(leaf_tree.element_type());
   if (!lb || md.size() < 2 || ld.size() < 3 || to_prune.element_type() != ffi::PRED)
     return Check(0, 0);
-  HistobartTermsArgs a = {};
+  BartzTermsArgs a = {};
   a.rows = int(LeadingRows(md, 2));
   a.trees = int(md[md.size() - 2]);
   a.leaves = int(ld[ld.size() - 2]);
@@ -709,13 +734,13 @@ ffi::Error TermsImpl(
   if (Elements(count.dimensions()) != Elements(count_out->dimensions()) ||
       Elements(prec.dimensions()) != Elements(prec_out->dimensions()))
     return Check(-3, 1);
-  if (int e = histobart_copy(stream, a.count, count.typed_data(),
+  if (int e = bartz_copy(stream, a.count, count.typed_data(),
                              4 * Elements(count.dimensions())))
     return Check(e, 1);
-  if (int e = histobart_copy(stream, a.prec, prec.typed_data(),
+  if (int e = bartz_copy(stream, a.prec, prec.typed_data(),
                              4 * Elements(prec.dimensions())))
     return Check(e, 1);
-  return Check(histobart_terms(stream, &a), 1);
+  return Check(bartz_terms(stream, &a), 1);
 }
 
 ffi::Error FinishImpl(
@@ -742,7 +767,7 @@ ffi::Error FinishImpl(
       affluence->element_type() != ffi::PRED ||
       to_prune->element_type() != ffi::PRED)
     return Check(0, 0);
-  HistobartFinishArgs a = {};
+  BartzFinishArgs a = {};
   a.rows = int(LeadingRows(md, 2));
   a.trees = int(md[md.size() - 2]);
   a.leaves = int(sd[sd.size() - 1]);
@@ -769,14 +794,14 @@ ffi::Error FinishImpl(
   a.log_trans_prior = log_trans_prior->typed_data();
   a.counts = counts->typed_data();
   const size_t nodes = size_t(a.rows) * a.trees * a.leaves;
-  if (int e = histobart_copy(stream, a.split_tree, split_in.untyped_data(), nodes * sb))
+  if (int e = bartz_copy(stream, a.split_tree, split_in.untyped_data(), nodes * sb))
     return Check(e, 1);
-  if (int e = histobart_copy(stream, a.affluence, affluence_in.untyped_data(), nodes))
+  if (int e = bartz_copy(stream, a.affluence, affluence_in.untyped_data(), nodes))
     return Check(e, 1);
-  return Check(histobart_finish(stream, &a), 1);
+  return Check(bartz_finish(stream, &a), 1);
 }
 
-// key [..., 2] gives the rows; see HistobartWishartArgs.
+// key [..., 2] gives the rows; see BartzWishartArgs.
 ffi::Error WishartImpl(
     Stream stream, int32_t k, int32_t mode, int32_t has_mult, int32_t has_fixed,
     int32_t do_eff, ffi::Buffer<ffi::U32> key, ffi::Buffer<ffi::F32> scal,
@@ -786,7 +811,7 @@ ffi::Error WishartImpl(
     ffi::Buffer<ffi::F32> prec_sum, ffi::Buffer<ffi::F32> eff_in,
     ffi::ResultBuffer<ffi::F32> value, ffi::ResultBuffer<ffi::F32> eff_out,
     ffi::ResultBuffer<ffi::F32> work) {
-  HistobartWishartArgs a = {};
+  BartzWishartArgs a = {};
   a.rows = int(LeadingRows(key.dimensions(), 1));
   if (a.rows == 0) return Check(0, 1);
   a.k = k;
@@ -812,7 +837,7 @@ ffi::Error WishartImpl(
       Elements(value->dimensions()) != size_t(a.rows) * (mode ? k * k : 1) ||
       a.kc < 1 || a.unit_size < 1 || a.ps_size < 1)
     return Check(-3, 1);
-  return Check(histobart_wishart(stream, &a), 1);
+  return Check(bartz_wishart(stream, &a), 1);
 }
 
 // leaf_tree [..., trees, k, leaves], split_tree [..., trees, leaves], used [...].
@@ -821,7 +846,7 @@ ffi::Error ScatterImpl(Stream stream, int32_t k, ffi::AnyBuffer leaf_tree,
                        ffi::ResultBuffer<ffi::S32> count,
                        ffi::ResultBuffer<ffi::F32> scatter) {
   const auto sd = split_tree.dimensions();
-  HistobartScatterArgs a = {};
+  BartzScatterArgs a = {};
   a.leaf_bytes = FloatBytes(leaf_tree.element_type());
   a.split_bytes = IndexBytes(split_tree.element_type());
   if (!a.leaf_bytes || !a.split_bytes || sd.size() < 2) return Check(0, 0);
@@ -836,13 +861,13 @@ ffi::Error ScatterImpl(Stream stream, int32_t k, ffi::AnyBuffer leaf_tree,
   a.scatter = scatter->typed_data();
   if (Elements(leaf_tree.dimensions()) != Elements(sd) * size_t(k))
     return Check(-3, 1);
-  return Check(histobart_scatter(stream, &a), 1);
+  return Check(bartz_scatter(stream, &a), 1);
 }
 
 }  // namespace
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartWishart, WishartImpl,
+    BartzWishart, WishartImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("k")
@@ -865,7 +890,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartScatter, ScatterImpl,
+    BartzScatter, ScatterImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("k")
@@ -880,7 +905,7 @@ namespace {
 }  // namespace
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartTerms, TermsImpl,
+    BartzTerms, TermsImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("k")
@@ -929,7 +954,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::U32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartFinish, FinishImpl,
+    BartzFinish, FinishImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("k")
@@ -955,7 +980,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::S32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartPropose, ProposeImpl,
+    BartzPropose, ProposeImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("q")
@@ -979,7 +1004,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartSparse, SparseImpl,
+    BartzSparse, SparseImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("augment")
@@ -1002,7 +1027,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartMs, MsImpl,
+    BartzMs, MsImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("k")
@@ -1013,7 +1038,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartZ, ZImpl,
+    BartzZ, ZImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("k")
@@ -1032,7 +1057,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartCov, CovImpl,
+    BartzCov, CovImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("k")
@@ -1043,7 +1068,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartGrowW, GrowWImpl,
+    BartzGrowW, GrowWImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("ipt")
@@ -1056,7 +1081,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartGSweep, GSweepImpl,
+    BartzGSweep, GSweepImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("ipt")
@@ -1081,7 +1106,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::S32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartGSweepShard, GSweepShardImpl,
+    BartzGSweepShard, GSweepShardImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("ipt")
@@ -1109,7 +1134,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::S32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartSum, SumImpl,
+    BartzSum, SumImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("mode")
@@ -1119,7 +1144,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartCount, CountImpl,
+    BartzCount, CountImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("mode")
@@ -1128,7 +1153,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::U32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartUpdateSum, UpdateSumImpl,
+    BartzUpdateSum, UpdateSumImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("mode")
@@ -1142,7 +1167,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::F32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartSweep, SweepImpl,
+    BartzSweep, SweepImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("mode")
@@ -1162,7 +1187,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::S32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartSweepShard, SweepShardImpl,
+    BartzSweepShard, SweepShardImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("mode")
@@ -1185,7 +1210,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::S32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartGrow, GrowImpl,
+    BartzGrow, GrowImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("ipt")
@@ -1196,7 +1221,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::Buffer<ffi::U32>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    HistobartStep, StepImpl,
+    BartzStep, StepImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<Stream>>()
         .Attr<int32_t>("mode")

@@ -1,15 +1,40 @@
-// histobart: the parts of a BART MCMC step that work on the trees rather
+/* bartz/src/bartz/mcmcstep/_cuda/src/forest.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// The parts of a BART MCMC step that work on the trees rather
 // than on the datapoints, one thread per tree.
 #pragma once
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
-#include "histobart_rng.cuh"
+#include "kernels.h"
+#include "rng.cuh"
 
-namespace histobart {
+namespace bartz {
 
-using ProposeArgs = ::HistobartProposeArgs;
+using ProposeArgs = ::BartzProposeArgs;
 
 constexpr int kMaxDepth = 32;
 
@@ -258,7 +283,7 @@ __global__ void propose_kernel(ProposeArgs a) {
   float* fm = a.fmoves + flat * 2;
   fm[0] = 1.f / (inv_ratio != 0.f ? inv_ratio : 1.f);
   fm[1] = log1pf(-exp1mlogu);
-  // the moves on the leaf indices, for histobart_grow
+  // the moves on the leaf indices, for bartz_grow
   const int mn = a.move_node[flat];
   int32_t* gt = a.gterms + flat * 8;
   gt[0] = (a.to_prune[flat] && tree < a.used[row]) + 2 * grow;
@@ -273,4 +298,4 @@ __global__ void propose_kernel(ProposeArgs a) {
     store_uint(static_cast<char*>(a.var_out) + base * a.var_bytes, a.var_bytes, node, var);
 }
 
-}  // namespace histobart
+}  // namespace bartz

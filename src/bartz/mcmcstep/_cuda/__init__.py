@@ -1,4 +1,4 @@
-# bartz/contrib/histobart/histobart/__init__.py
+# bartz/src/bartz/mcmcstep/_cuda/__init__.py
 #
 # Copyright (c) 2026, The Bartz Contributors
 #
@@ -22,15 +22,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Histocache-style CUDA reductions for bartz."""
+"""Custom CUDA kernels for the MCMC step."""
 
-from histobart._reduction import (
-    HistocacheReduction,
-    count,
-    register,
-    sum_by_index,
-    sweep,
-    update_and_sum,
-)
+# ruff: noqa: F401
 
-__all__ = ['HistocacheReduction', 'count', 'register', 'sum_by_index', 'sweep', 'update_and_sum']
+from bartz.mcmcstep._cuda._config import CudaReduction
+from bartz.mcmcstep._cuda._library import build_library

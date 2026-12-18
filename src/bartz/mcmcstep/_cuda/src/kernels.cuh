@@ -1,4 +1,29 @@
-// histobart: single-pass per-leaf reductions for BART MCMC (bartz), built on
+/* bartz/src/bartz/mcmcstep/_cuda/src/kernels.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// Single-pass per-leaf reductions for BART MCMC (bartz), built on
 // the histocache privatization / write-combining ideas.
 //
 // Each block owns a contiguous chunk of one (row, datapoints) slab and reduces
@@ -21,7 +46,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace histobart {
+namespace bartz {
 
 enum Mode : int { kAuto = 0, kSmemAtomic = 1, kSmemPrivate = 2, kCacheSpill = 3, kNoop = 9 };
 
@@ -194,4 +219,4 @@ __global__ void reduce_kernel(const float* vals, const IdxT* idx, AccT* out,
   }
 }
 
-}  // namespace histobart
+}  // namespace bartz

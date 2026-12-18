@@ -1,4 +1,29 @@
-// histobart: what bartz does on the trees before and after the loop over
+/* bartz/src/bartz/mcmcstep/_cuda/src/terms.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// What bartz does on the trees before and after the loop over
 // them (caches of the proposed moves, posterior and likelihood terms of the
 // leaves, scan order, bookkeeping of the accepted moves), as kernels with a
 // thread per tree or per leaf.
@@ -7,15 +32,15 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
-#include "histobart_forest.cuh"
-#include "histobart_gsweep.cuh"
-#include "histobart_rng.cuh"
+#include "kernels.h"
+#include "forest.cuh"
+#include "gsweep.cuh"
+#include "rng.cuh"
 
-namespace histobart {
+namespace bartz {
 
-using TermsArgs = ::HistobartTermsArgs;
-using FinishArgs = ::HistobartFinishArgs;
+using TermsArgs = ::BartzTermsArgs;
+using FinishArgs = ::BartzFinishArgs;
 
 constexpr int kAux = 8;  // ints per tree: allowed, lrt_affluent [3], counts [3]
 
@@ -218,7 +243,7 @@ struct TermsView {
     row = int(flat / a.trees), tree = int(flat % a.trees);
     K = a.k, KK = K * K, L = a.leaves;
     if (a.scalar) {
-      // the layout of histobart_sweep
+      // the layout of bartz_sweep
       TT = 16, oLrt = 5, oGather = 8, oOff = 12, oPar = 14, US = 8;
     } else {
       TT = kGHeader + 4 * KK + 3 * K;
@@ -553,4 +578,4 @@ __global__ void finish_count_kernel(FinishArgs a) {
   for (int i = 0; i < 4; ++i) a.counts[row * 4 + i] = n[i];
 }
 
-}  // namespace histobart
+}  // namespace bartz

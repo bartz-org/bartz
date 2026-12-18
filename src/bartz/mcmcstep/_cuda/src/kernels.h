@@ -1,4 +1,29 @@
-// C API of the histobart kernels. All pointers are device pointers.
+/* bartz/src/bartz/mcmcstep/_cuda/src/kernels.h
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// C API of the bartz CUDA kernels. All pointers are device pointers.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -8,12 +33,12 @@ extern "C" {
 #endif
 
 // out[r, b] = sum_i vals[r, i] * (idx[r, i] == b)
-int histobart_sum(void* stream, const float* vals, const void* idx,
+int bartz_sum(void* stream, const float* vals, const void* idx,
                   int idx_bytes, float* out, int64_t rows, int64_t n,
                   int nbins, int mode, int items_per_thread);
 
 // out[r, b] = sum_i (idx[r, i] == b)
-int histobart_count(void* stream, const void* idx, int idx_bytes,
+int bartz_count(void* stream, const void* idx, int idx_bytes,
                     uint32_t* out, int64_t rows, int64_t n, int nbins,
                     int mode, int items_per_thread);
 
@@ -22,19 +47,18 @@ int histobart_count(void* stream, const void* idx, int idx_bytes,
 // If t_cur is not null, idx and idx_prev are the same [rows, trees, n] array
 // family and row r uses the slabs t_cur[r] and t_prev[r] (t_bytes wide
 // unsigned integers, read on device).
-int histobart_update_sum(void* stream, const float* resid, const void* idx,
+int bartz_update_sum(void* stream, const float* resid, const void* idx,
                          const void* idx_prev, const float* delta_prev,
                          int idx_bytes, float* resid_out, float* out,
                          int64_t rows, int64_t n, int nbins, int mode,
                          int items_per_thread, int64_t trees,
                          const void* t_cur, const void* t_prev, int t_bytes);
 
-// Arguments of histobart_sweep. All arrays have a leading [rows] axis.
-typedef struct HistobartSweepArgs {
+// Arguments of bartz_sweep. All arrays have a leading [rows] axis.
+typedef struct BartzSweepArgs {
   int64_t n;
   int rows, trees, leaves;
   int blocks_per_row, items_per_block;  // set by the launcher
-  int debug;     // benchmarking: skip the pass (1), barrier (2), math (4)
   int wide;      // vector loads, set by the launcher
   int col_shift;  // log2 of the histogram columns, set by the launcher
   int leaf_f16;  // round the leaves to float16 precision
@@ -73,22 +97,22 @@ typedef struct HistobartSweepArgs {
   float* sums;         // [trees, leaves], scratch
   int* arrive;         // [trees], scratch
   uint32_t* gcount;    // fused, [trees], scratch
-  // data sharded across devices, see HistobartGSweepArgs; not if fused
+  // data sharded across devices, see BartzGSweepArgs; not if fused
   int ndev, dev, box_stride;
   float* box;
   uint64_t* inbox[16];
   uint64_t* relay;
-} HistobartSweepArgs;
+} BartzSweepArgs;
 
 // The sequential stage of a BART MCMC step, for all trees, in one kernel.
 // mode 9 skips the kernel (for timing); items_per_thread and threads tune
 // the launch, 0 for automatic.
-int histobart_sweep(void* stream, const HistobartSweepArgs* args,
+int bartz_sweep(void* stream, const BartzSweepArgs* args,
                     int idx_bytes, int x_bytes, int mode, int items_per_thread,
                     int threads);
 
-// Arguments of histobart_grow. All arrays have a leading [rows] axis.
-typedef struct HistobartGrowArgs {
+// Arguments of bartz_grow. All arrays have a leading [rows] axis.
+typedef struct BartzGrowArgs {
   int64_t n;
   int rows, trees;
   int x_rows, p;                         // x is [x_rows, p, n], x_rows 1 or rows
@@ -105,16 +129,16 @@ typedef struct HistobartGrowArgs {
   const void* w;
   int wcomps, w_rows, w_f16;
   float* psum;
-} HistobartGrowArgs;
+} BartzGrowArgs;
 
 // The update of the leaf indices of the parallel stage of a BART MCMC step,
 // for all trees, in one kernel.
-int histobart_grow(void* stream, const HistobartGrowArgs* args, int idx_bytes,
+int bartz_grow(void* stream, const BartzGrowArgs* args, int idx_bytes,
                    int x_bytes, int items_per_thread);
 
-// Arguments of histobart_gsweep. All arrays have a leading [rows] axis but
+// Arguments of bartz_gsweep. All arrays have a leading [rows] axis but
 // the weights, which have [w_rows], 1 or rows.
-typedef struct HistobartGSweepArgs {
+typedef struct BartzGSweepArgs {
   int64_t n;
   int rows, trees, leaves;
   int k;         // components of the response
@@ -145,35 +169,34 @@ typedef struct HistobartGSweepArgs {
   float* sums;       // [trees, leaves, k], scratch
   int* arrive;       // [trees], scratch
   // data sharded across devices: the kernels of the devices exchange the sums
-  // of each tree through the inboxes, see histobart_box.cuh
+  // of each tree through the inboxes, see box.cuh
   int ndev, dev, box_stride;  // devices if > 1, index of this one, flags per row
   float* box;  // flags [rows, box_stride]
   uint64_t* inbox[16];  // of each device [rows, 2, ndev, leaves * k]
   uint64_t* relay;  // if the inboxes are host memory: device memory, same shape
-  int debug;  // timing experiments: 1 no pass, 2 no barrier, 4 no math
-} HistobartGSweepArgs;
+} BartzGSweepArgs;
 
-// Like histobart_gsweep on one of the `ndev` devices the data is sharded
+// Like bartz_gsweep on one of the `ndev` devices the data is sharded
 // across. The calls on the devices have to run at the same time, on different
 // threads, with the same `key` (2 words) in device memory to pair them, and
 // `dev` pointing to the index of the device. Blocks until done.
-int histobart_sweep_shard(void* stream, const HistobartSweepArgs* args,
+int bartz_sweep_shard(void* stream, const BartzSweepArgs* args,
                           int idx_bytes, int mode, int ipt, int threads,
                           int ndev, const int32_t* dev, const uint32_t* key);
-int histobart_gsweep_shard(void* stream, const HistobartGSweepArgs* args,
+int bartz_gsweep_shard(void* stream, const BartzGSweepArgs* args,
                            int idx_bytes, int resid_bytes, int w_bytes, int ipt,
                            int threads, int ndev, const int32_t* dev,
                            const uint32_t* key);
 
 // The sequential stage of a BART MCMC step for any model, in one kernel.
 // Without weights w_bytes is ignored.
-int histobart_gsweep(void* stream, const HistobartGSweepArgs* args,
+int bartz_gsweep(void* stream, const BartzGSweepArgs* args,
                      int idx_bytes, int resid_bytes, int w_bytes,
                      int items_per_thread, int threads);
 
-// Arguments of histobart_pre. The arrays with a [rows] axis are per chain,
+// Arguments of bartz_pre. The arrays with a [rows] axis are per chain,
 // the others are shared.
-typedef struct HistobartDataArgs {
+typedef struct BartzDataArgs {
   int y_rows, err_rows, inv_rows;  // 1 or rows
   int64_t n;
   int rows, k;
@@ -196,13 +219,13 @@ typedef struct HistobartDataArgs {
   const float* par;
   const uint32_t* key;   // [rows, 2], threefry key
   float* ms;             // [rows, k], sum of the squared residuals that count
-} HistobartDataArgs;
+} BartzDataArgs;
 
 // The pass over the data that opens a BART MCMC step: the sum of squares of
 // the residuals and the update of the latent variable of binary regression.
-int histobart_pre(void* stream, const HistobartDataArgs* args, int resid_bytes);
+int bartz_pre(void* stream, const BartzDataArgs* args, int resid_bytes);
 
-typedef struct HistobartCovArgs {
+typedef struct BartzCovArgs {
   int inv_rows;  // 1 or rows
   int64_t n;
   int rows, k;
@@ -212,12 +235,12 @@ typedef struct HistobartCovArgs {
   const void* resid;  // [rows, k, n]
   const void* inv;    // [inv_comps, n]
   float* out;
-} HistobartCovArgs;
+} BartzCovArgs;
 
 // The second moments of the residuals times the inverse error scales.
-int histobart_cov(void* stream, const HistobartCovArgs* args, int resid_bytes);
+int bartz_cov(void* stream, const BartzCovArgs* args, int resid_bytes);
 
-typedef struct HistobartProposeArgs {
+typedef struct BartzProposeArgs {
   int ms_rows, bl_rows, ppg_rows;  // 1 or rows
   int ppg_size;
   int rows, trees;
@@ -237,7 +260,7 @@ typedef struct HistobartProposeArgs {
   int whole_key;             // the key is the one of the step on the trees
   const uint8_t* to_prune;   // [rows, trees], prunes pending from the last step
   const int32_t* move_node;  // [rows, trees], their nodes
-  int32_t* gterms;           // [rows, trees, 8], terms of histobart_grow
+  int32_t* gterms;           // [rows, trees, 8], terms of bartz_grow
   // [rows, trees, 13]: allowed, grow, num_growable, lrt_nodes [3], lr_leaves
   // [2], grow_var, grow_split, lrt_growable [3]
   int32_t* imoves;
@@ -247,14 +270,14 @@ typedef struct HistobartProposeArgs {
   int ls_rows, trows, cols;
   const float* log_s;
   float* table;
-} HistobartProposeArgs;
+} BartzProposeArgs;
 
 // Propose a move for each tree, like bartz's propose_moves.
-int histobart_propose(void* stream, const HistobartProposeArgs* args);
+int bartz_propose(void* stream, const BartzProposeArgs* args);
 
-// Arguments of histobart_terms. Arrays have a leading [rows] axis unless
+// Arguments of bartz_terms. Arrays have a leading [rows] axis unless
 // marked as common.
-typedef struct HistobartTermsArgs {
+typedef struct BartzTermsArgs {
   int pn_size;  // p_nonterminal, mdn, mpl, the units and quant are per row
   int rows, trees, leaves, k;
   int mv;           // the response has a components axis
@@ -266,10 +289,10 @@ typedef struct HistobartTermsArgs {
   int has_mdn, has_mpl;
   int random_scan;
   int has_quant, nmant;
-  int scalar;       // lay out the terms for histobart_sweep
+  int scalar;       // lay out the terms for bartz_sweep
   int leaf_bytes;
   int su_size, lu_size, ru_size, res_size;
-  const int32_t* imoves;       // [trees, 13], see HistobartProposeArgs
+  const int32_t* imoves;       // [trees, 13], see BartzProposeArgs
   const float* fmoves;         // [trees, 2]
   const uint8_t* to_prune;     // [trees]
   const int32_t* move_node;    // [trees]
@@ -291,7 +314,7 @@ typedef struct HistobartTermsArgs {
   const int32_t* quant;        // common
   const uint32_t* key;         // [2], the key of the step on the trees
   // outputs
-  float* tree_terms;  // as taken by histobart_gsweep, in scan order
+  float* tree_terms;  // as taken by bartz_gsweep, in scan order
   float* leaf_terms;
   float* units;
   uint32_t* order;    // [trees], the trees in scan order
@@ -299,13 +322,13 @@ typedef struct HistobartTermsArgs {
   float* mprec;       // [trees, comps]
   float* work;        // [trees, leaves + 2, k k + 1]
   uint32_t* scratch;  // [trees], on return the scan position of each tree
-} HistobartTermsArgs;
+} BartzTermsArgs;
 
 // What bartz does between the update of the leaf indices and the loop over
 // the trees.
-int histobart_terms(void* stream, const HistobartTermsArgs* args);
+int bartz_terms(void* stream, const BartzTermsArgs* args);
 
-typedef struct HistobartFinishArgs {
+typedef struct BartzFinishArgs {
   int rows, trees, leaves, k;
   int tt;  // terms per tree
   int leaf_bytes, split_bytes;
@@ -328,14 +351,14 @@ typedef struct HistobartFinishArgs {
   float* log_lik;
   float* log_trans_prior;
   int32_t* counts;           // [4]: grow, prune proposed; grow, prune accepted
-} HistobartFinishArgs;
+} BartzFinishArgs;
 
 // What bartz does on the trees after the loop over them.
-int histobart_finish(void* stream, const HistobartFinishArgs* args);
+int bartz_finish(void* stream, const BartzFinishArgs* args);
 
-// Arguments of histobart_wishart: a draw of a precision per row from its
+// Arguments of bartz_wishart: a draw of a precision per row from its
 // conjugate posterior, see bartz's sample_wishart_posterior.
-typedef struct HistobartWishartArgs {
+typedef struct BartzWishartArgs {
   int rows, k;
   int mode;       // 0 scalar, 1 independent components (diagonal), 2 dense
   int kc;         // counts per row
@@ -354,13 +377,13 @@ typedef struct HistobartWishartArgs {
   float* value;            // [rows, k, k] or (scalar) [rows]
   float* eff_out;          // [rows, eff_size]
   float* work;             // [rows, 2, k, k]
-} HistobartWishartArgs;
+} BartzWishartArgs;
 
-int histobart_wishart(void* stream, const HistobartWishartArgs* args);
+int bartz_wishart(void* stream, const BartzWishartArgs* args);
 
-// Arguments of histobart_scatter: count and sum of outer products of the
+// Arguments of bartz_scatter: count and sum of outer products of the
 // leaves of the trees in use.
-typedef struct HistobartScatterArgs {
+typedef struct BartzScatterArgs {
   int rows, trees, leaves, k;
   int leaf_bytes, split_bytes;
   const void* leaf_tree;   // [rows, trees, k, leaves]
@@ -368,12 +391,12 @@ typedef struct HistobartScatterArgs {
   const int32_t* used;     // [rows]
   int32_t* count;          // [rows]
   float* scatter;          // [rows, k, k], in leaf storage units
-} HistobartScatterArgs;
+} BartzScatterArgs;
 
-int histobart_scatter(void* stream, const HistobartScatterArgs* args);
+int bartz_scatter(void* stream, const BartzScatterArgs* args);
 
-// Arguments of histobart_sparse: bartz's step_sparse.
-typedef struct HistobartSparseArgs {
+// Arguments of bartz_sparse: bartz's step_sparse.
+typedef struct BartzSparseArgs {
   int rows, trees, leaves, p;
   int ls_rows, ms_rows, th_rows, par_rows, on_rows;
   int var_bytes, split_bytes, max_split_bytes;
@@ -393,18 +416,12 @@ typedef struct HistobartSparseArgs {
   float* swork;            // [rows, 34]
   float* twork;            // [rows, trees, 4, leaves]
   float* gwork;            // [rows, num_grid + 1]
-} HistobartSparseArgs;
+} BartzSparseArgs;
 
-int histobart_sparse(void* stream, const HistobartSparseArgs* args);
+int bartz_sparse(void* stream, const BartzSparseArgs* args);
 
 // Copy `bytes` on the device, unless `dst == src`.
-int histobart_copy(void* stream, void* dst, const void* src, size_t bytes);
-
-// Wall seconds and calls of the sweep [0] and grow [1] kernels, accumulated
-// if the environment variable HISTOBART_PROFILE is set (which makes them
-// synchronous).
-void histobart_profile(double* seconds, int64_t* calls, int reset);
-void histobart_profile_dump(int reset);
+int bartz_copy(void* stream, void* dst, const void* src, size_t bytes);
 
 #ifdef __cplusplus
 }

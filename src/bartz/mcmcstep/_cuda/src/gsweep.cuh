@@ -1,5 +1,30 @@
-// histobart general sweep: bartz's loop over trees as one persistent kernel,
-// like histobart_sweep.cuh, for every model the latter does not cover:
+/* bartz/src/bartz/mcmcstep/_cuda/src/gsweep.cuh
+ *
+ * Copyright (c) 2026, The Bartz Contributors
+ *
+ * This file is part of bartz.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// General sweep: bartz's loop over trees as one persistent kernel,
+// like sweep.cuh, for every model the latter does not cover:
 // multivariate responses, error scales and missing values (weights on the
 // datapoints), a variable number of trees in use, half precision residuals.
 //
@@ -16,12 +41,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "histobart.h"
-#include "histobart_box.cuh"
+#include "kernels.h"
+#include "box.cuh"
 
-namespace histobart {
+namespace bartz {
 
-using GSweepArgs = ::HistobartGSweepArgs;
+using GSweepArgs = ::BartzGSweepArgs;
 
 constexpr int kGHeader = 16;  // scalars at the head of the terms of a tree
 enum GTreeTerm : int {
@@ -361,7 +386,7 @@ __global__ void gsweep_kernel(GSweepArgs a) {
     const IdxT* cur = idx + int64_t(a.tree_index[bt]) * n;
     float* gsum = a.sums + bt * LK;
 
-    if (!(a.debug & 1)) pass(t == 0 ? rin0 : resid, prev, cur);
+    pass(t == 0 ? rin0 : resid, prev, cur);
     __syncthreads();
     // each warp sums the columns of its slots, clearing them for the next tree
     for (int b = warp; b < LK; b += warps) {
@@ -379,7 +404,7 @@ __global__ void gsweep_kernel(GSweepArgs a) {
         if (ssum[b] != 0.0f) atomicAdd(&gsum[b], ssum[b]);
       __syncthreads();
       // barrier: every block of the row has merged its histogram
-      if (tid == 0 && !(a.debug & 2)) {
+      if (tid == 0) {
         __threadfence();
         const int before = atomicAdd(&a.arrive[bt], 1);
         if (before + 1 < a.blocks_per_row) {
@@ -396,7 +421,6 @@ __global__ void gsweep_kernel(GSweepArgs a) {
                    int64_t(row) * 2 * a.ndev * LK, a.ndev, a.dev, t,
                    shared ? gsum : ssum, ssum, LK, writer);
 
-    if (a.debug & 4) { prev = cur; continue; }
     // ---- per-tree math, evaluated identically by every block
     const float* sums = shared && a.ndev <= 1 ? gsum : ssum;
     const float* tt = a.tree_terms + bt * TT;
@@ -504,4 +528,4 @@ __global__ void gsweep_kernel(GSweepArgs a) {
   if (prev || rin0 != resid) pass(prev ? resid : rin0, prev, nullptr);
 }
 
-}  // namespace histobart
+}  // namespace bartz

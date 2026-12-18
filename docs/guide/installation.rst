@@ -51,3 +51,17 @@ To install a specific commit, do
     pip install bartz[cuda13]
 
 The CUDA version can be read from the output of the command, e.g., :code:`nvidia-smi`. For other GPUs, follow `the installation instructions of jax <https://docs.jax.dev/en/latest/installation.html>`_.
+
+CUDA kernels
+------------
+
+On NVIDIA GPUs, the MCMC can run with custom CUDA kernels in place of the jax implementation, which is typically about twice as fast:
+
+.. code-block:: python
+
+    from bartz import Bart
+    from bartz.mcmcstep import CudaReduction
+
+    bart = Bart(X, y, init_kw=dict(resid_reduction_config=CudaReduction()))
+
+The kernels are compiled the first time they are used, which takes a few minutes, and cached. This requires a C++ compiler (e.g., :code:`g++`) and the CUDA compiler :code:`nvcc`; the :code:`cuda13` extra installs the latter, while with :code:`cuda12` it comes with the CUDA toolkit. See `bartz.mcmcstep.build_library`.

@@ -26,9 +26,14 @@
 Run `make tests-gpu` on a cloud GPU with Modal, see `make tests-modal`.
 
 The image holds the locked dependencies, so it's rebuilt only when they change;
-the files git doesn't ignore are uploaded at each run. The jax compilation
-cache persists in a Modal volume, which keeps a folder per python and jax
-version until it goes unused for 15 days.
+the files in the git index are uploaded at each run, so `git add` a new file to
+upload it. The jax compilation cache persists in a Modal volume, which keeps a
+folder per python and jax version until it goes unused for 15 days.
+
+Use T4s only one at a time: on many Modal machines with several T4s, copies
+between the GPUs come out as zeros or stale data in some processes and not in
+others, so arrays jax moves between GPUs are silently wrong. For several GPUs,
+use L4s, which have all been sound.
 """
 
 import argparse
@@ -47,6 +52,7 @@ import modal
 from modal.types import FileEntry, FileEntryType
 
 ROOT = '/root/bartz'
+EXTRAS = '--extra=cuda13'
 
 
 def uv_version() -> str:
@@ -71,9 +77,9 @@ def bartz_version() -> str:
 
 @cache
 def checkout() -> frozenset[Path]:
-    """List the files git doesn't ignore, the ones to upload."""
+    """List the files in the git index, the ones to upload."""
     files = subprocess.run(
-        ('git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'),  # noqa: S607
+        ('git', 'ls-files', '--cached', '-z'),  # noqa: S607
         check=True,
         capture_output=True,
         text=True,
@@ -88,7 +94,7 @@ image = (
     .dockerfile_commands(
         f'COPY --from=ghcr.io/astral-sh/uv:{uv_version()} /uv /usr/local/bin/uv',
         'COPY /pyproject.toml /uv.lock /.python-version /deps/',
-        'RUN uv sync --project=/deps --frozen --no-install-workspace --extra=cuda13',
+        f'RUN uv sync --project=/deps --frozen --no-install-workspace {EXTRAS}',
         context_files={
             f'/{f}': f for f in ('pyproject.toml', 'uv.lock', '.python-version')
         },
@@ -128,7 +134,14 @@ def prune_cache(volume: modal.Volume, max_idle: float) -> None:
 @app.function(gpu='T4', cpu=4, timeout=3600, volumes={'/jax_cache': jax_cache})
 def tests(group: str, args: str, version: str) -> int:
     Path(ROOT, 'config', 'jax_cache').symlink_to('/jax_cache')
-    command = ('make', 'tests-gpu', f'GROUP={group}', f'ARGS={args}')
+    # the image's extra, not the one the Makefile infers from the driver
+    command = (
+        'make',
+        'tests-gpu',
+        f'GROUP={group}',
+        f'ARGS={args}',
+        f'EXTRAS={EXTRAS}',
+    )
     env = dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION=version)
     # the arguments come from the developer or CI running this
     return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode  # noqa: S603
@@ -138,7 +151,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='Run `make tests-gpu` on Modal.')
     parser.add_argument('--group', default='', help='GROUP of `make tests-gpu`')
     parser.add_argument('--args', default='', help='ARGS of `make tests-gpu`')
-    parser.add_argument('--gpu', default='T4', help='Modal GPU type')
+    parser.add_argument(
+        '--gpu', default='T4', help="Modal GPU type. Don't use T4:<N>, it's broken"
+    )
     cli = parser.parse_args()
     version = bartz_version()
     prune_cache(jax_cache, max_idle=15 * 24 * 3600)

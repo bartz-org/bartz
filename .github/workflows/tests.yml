@@ -108,9 +108,44 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           free -h
 
+      # the latest cache saved on main, see "Save the jax compilation cache"
+      - name: Restore the jax compilation cache
+        id: jax-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: config/jax_cache
+          # new at each run and attempt, so it never matches: it's the key the
+          # save step uses
+          key: jax-${{ matrix.target }}-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jax-${{ matrix.target }}-${{ matrix.group }}-
+
       - name: Run unit tests
         timeout-minutes: 60
-        run: make ${{ matrix.target }} GROUP=${{ matrix.group }}
+        env:
+          # runners have various CPU models, each with its own compiled
+          # programs, so the cache keeps those used last up to this size, which
+          # for the 12 test jobs must fit well within the 10 GB GitHub gives
+          JAX_COMPILATION_CACHE_MAX_SIZE: 200000000
+        run: |
+          touch "$RUNNER_TEMP/tests-start"
+          make ${{ matrix.target }} GROUP=${{ matrix.group }}
+
+      - name: Show the size of the jax compilation cache
+        run: du -sh config/jax_cache/*
+
+      # Each run on main saves a new cache, GitHub evicts the old ones. The
+      # caches a PR saves would be visible only to that PR, so PRs don't save.
+      - name: Drop the jax compilation caches of other versions
+        if: github.ref == 'refs/heads/main'
+        # the tests stamp the folder of the versions they use, see conftest.py
+        run: find config/jax_cache -mindepth 1 -maxdepth 1 -type d ! -newer "$RUNNER_TEMP/tests-start" -exec rm -r {} +
+
+      - name: Save the jax compilation cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: config/jax_cache
+          key: ${{ steps.jax-cache.outputs.cache-primary-key }}
 
       - name: Save coverage information
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

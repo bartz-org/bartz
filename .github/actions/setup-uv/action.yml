@@ -30,9 +30,15 @@ description: >-
 
 inputs:
   cache-suffix:
-    description: Suffix appended to the uv cache key.
+    description: >-
+      Suffix appended to the uv cache key, to keep apart jobs that install
+      different packages: only the first job to save under a key fills it.
     required: false
     default: ""
+  enable-cache:
+    description: Whether to use the GitHub Actions cache for uv, see setup-uv.
+    required: false
+    default: auto
 
 runs:
   using: composite
@@ -52,4 +58,12 @@ runs:
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         version: ${{ steps.pin.outputs.version }}
+        enable-cache: ${{ inputs.enable-cache }}
+        # changes to the dependencies in pyproject.toml show up in uv.lock
+        # too, while its other settings don't change the packages
+        cache-dependency-glob: uv.lock
         cache-suffix: ${{ inputs.cache-suffix }}
+        # the caches a PR saves are visible only to that PR, while those saved
+        # on main are visible to all: save only on main, so PRs don't fill the
+        # cache storage with copies
+        save-cache: ${{ github.ref == 'refs/heads/main' }}

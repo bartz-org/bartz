@@ -103,12 +103,16 @@ jobs:
           cache-suffix: ${{ matrix.target == 'tests-old' && '-tests-old' || '' }}
 
       - name: Show runner hardware
+        id: hardware
         run: |
           nproc
           grep -m1 'model name' /proc/cpuinfo
           free -h
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | sed -E 's/.*: //; s/[^A-Za-z0-9]+/-/g')
+          echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
 
-      # the latest cache saved on main, see "Save the jax compilation cache"
+      # The latest cache saved on main for this CPU model, since each compiles
+      # its own programs. See "Save the jax compilation cache".
       - name: Restore the jax compilation cache
         id: jax-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -116,29 +120,39 @@ jobs:
           path: config/jax_cache
           # new at each run and attempt, so it never matches: it's the key the
           # save step uses
-          key: jax-${{ matrix.target }}-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: jax-${{ matrix.target }}-${{ matrix.group }}-
+          key: jax-${{ matrix.target }}-${{ matrix.group }}-${{ steps.hardware.outputs.cpu }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jax-${{ matrix.target }}-${{ matrix.group }}-${{ steps.hardware.outputs.cpu }}-
+
+      # Linux updates the access time of a file it reads only if older than a
+      # day or than the file's last change (the relatime mount option), so
+      # setting it to 1970 shows later which files the tests read.
+      - name: Mark the jax compilation cache as unread
+        run: |
+          mkdir -p config/jax_cache
+          find config/jax_cache -type f -exec touch -a -d @0 {} +
+          touch "$RUNNER_TEMP/tests-start"
 
       - name: Run unit tests
         timeout-minutes: 60
-        env:
-          # runners have various CPU models, each with its own compiled
-          # programs, so the cache keeps those used last up to this size, which
-          # for the 12 test jobs must fit well within the 10 GB GitHub gives
-          JAX_COMPILATION_CACHE_MAX_SIZE: 200000000
-        run: |
-          touch "$RUNNER_TEMP/tests-start"
-          make ${{ matrix.target }} GROUP=${{ matrix.group }}
+        run: make ${{ matrix.target }} GROUP=${{ matrix.group }}
 
-      - name: Show the size of the jax compilation cache
-        run: du -sh config/jax_cache/*
+      - name: Show the use of the jax compilation cache
+        run: |
+          du -sh config/jax_cache/*
+          start="$RUNNER_TEMP/tests-start"
+          restored=$(find config/jax_cache -name '*-cache' ! -newer "$start" | wc -l)
+          used=$(find config/jax_cache -name '*-cache' ! -newer "$start" -anewer "$start" | wc -l)
+          compiled=$(find config/jax_cache -name '*-cache' -newer "$start" | wc -l)
+          echo "jax programs: $restored restored, $used of them used, $compiled compiled"
 
       # Each run on main saves a new cache, GitHub evicts the old ones. The
       # caches a PR saves would be visible only to that PR, so PRs don't save.
-      - name: Drop the jax compilation caches of other versions
+      - name: Drop the jax programs the tests didn't use
         if: github.ref == 'refs/heads/main'
-        # the tests stamp the folder of the versions they use, see conftest.py
-        run: find config/jax_cache -mindepth 1 -maxdepth 1 -type d ! -newer "$RUNNER_TEMP/tests-start" -exec rm -r {} +
+        # of old code or of other versions of jax, which would pile up
+        run: |
+          find config/jax_cache -type f ! -anewer "$RUNNER_TEMP/tests-start" -delete
+          find config/jax_cache -mindepth 1 -type d -empty -delete
 
       - name: Save the jax compilation cache
         if: github.ref == 'refs/heads/main'

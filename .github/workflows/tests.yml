@@ -118,9 +118,12 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: config/jax_cache
-          # new at each run and attempt, so it never matches: it's the key the
-          # save step uses
+
+          # full cache key, also used by "save the jax compilation cache", which
+          # includes run id and run attempt such that it can never match
           key: jax-${{ matrix.target }}-${{ matrix.group }}-${{ steps.hardware.outputs.cpu }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+          # prefix of the full key looked at for matching
           restore-keys: jax-${{ matrix.target }}-${{ matrix.group }}-${{ steps.hardware.outputs.cpu }}-
 
       # Linux updates the access time of a file it reads only if older than a

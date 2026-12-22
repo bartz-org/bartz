@@ -130,14 +130,36 @@ jobs:
       # day or than the file's last change (the relatime mount option), so
       # setting it to 1970 shows later which files the tests read.
       - name: Mark the jax compilation cache as unread
+        id: mark
         run: |
           mkdir -p config/jax_cache
           find config/jax_cache -type f -exec touch -a -d @0 {} +
           touch "$RUNNER_TEMP/tests-start"
+          # without the relatime behavior, as with the noatime mount option,
+          # the used programs would look unused, so don't save then
+          probe=$(mktemp -p config/jax_cache)
+          echo probe > "$probe"
+          touch -a -d @0 "$probe"
+          cat "$probe"
+          if [ "$(stat -c %X "$probe")" != 0 ]; then
+            echo "atime-works=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::reading a file doesn't update its access time, so the jax compilation cache won't be saved"
+          fi
+          rm "$probe"
 
       - name: Run unit tests
         timeout-minutes: 60
         run: make ${{ matrix.target }} GROUP=${{ matrix.group }}
+
+      # before the steps on the jax compilation cache, which mustn't block it
+      - name: Save coverage information
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          archive: false # the artifact name is equal to the file name
+          path: .coverage*
+          include-hidden-files: true
+          if-no-files-found: error
 
       - name: Show the use of the jax compilation cache
         run: |
@@ -151,26 +173,18 @@ jobs:
       # Each run on main saves a new cache, GitHub evicts the old ones. The
       # caches a PR saves would be visible only to that PR, so PRs don't save.
       - name: Drop the jax programs the tests didn't use
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.mark.outputs.atime-works == 'true'
         # of old code or of other versions of jax, which would pile up
         run: |
           find config/jax_cache -type f ! -anewer "$RUNNER_TEMP/tests-start" -delete
           find config/jax_cache -mindepth 1 -type d -empty -delete
 
       - name: Save the jax compilation cache
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.mark.outputs.atime-works == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: config/jax_cache
           key: ${{ steps.jax-cache.outputs.cache-primary-key }}
-
-      - name: Save coverage information
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          archive: false # the artifact name is equal to the file name
-          path: .coverage*
-          include-hidden-files: true
-          if-no-files-found: error
 
   tests-gpu:
     name: tests-gpu/${{ matrix.group }}

@@ -99,18 +99,59 @@ jobs:
       - name: Install uv
         uses: ./.github/actions/setup-uv
         with:
-          cache-suffix: -${{ matrix.target }}-${{ matrix.group }}
+          # tests-old installs the oldest supported packages
+          cache-suffix: ${{ matrix.target == 'tests-old' && '-tests-old' || '' }}
 
       - name: Show runner hardware
+        id: hardware
         run: |
           nproc
           grep -m1 'model name' /proc/cpuinfo
           free -h
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | sed -E 's/.*: //; s/[^A-Za-z0-9]+/-/g')
+          echo "cpu=$cpu" >> "$GITHUB_OUTPUT"
+
+      # The latest cache saved on main for this CPU model, since each compiles
+      # its own programs. See "Save the jax compilation cache".
+      - name: Restore the jax compilation cache
+        id: jax-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: config/jax_cache
+
+          # full cache key, also used by "save the jax compilation cache", which
+          # includes run id and run attempt such that it can never match
+          key: jax-${{ matrix.target }}-${{ matrix.group }}-${{ steps.hardware.outputs.cpu }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+          # prefix of the full key looked at for matching
+          restore-keys: jax-${{ matrix.target }}-${{ matrix.group }}-${{ steps.hardware.outputs.cpu }}-
+
+      # Linux updates the access time of a file it reads only if older than a
+      # day or than the file's last change (the relatime mount option), so
+      # setting it to 1970 shows later which files the tests read.
+      - name: Mark the jax compilation cache as unread
+        run: |
+          mkdir -p config/jax_cache
+          find config/jax_cache -type f -exec touch -a -d @0 {} +
+          touch "$RUNNER_TEMP/tests-start"
+          # without the relatime behavior, as with the noatime mount option,
+          # the used programs would look unused and get dropped
+          probe=$(mktemp -p config/jax_cache)
+          echo probe > "$probe"
+          touch -a -d @0 "$probe"
+          cat "$probe" > /dev/null
+          atime=$(stat -c %X "$probe")
+          rm "$probe"
+          if [ "$atime" = 0 ]; then
+            echo "::error::reading a file doesn't update its access time, which the jax cache steps rely on"
+            exit 1
+          fi
 
       - name: Run unit tests
         timeout-minutes: 60
         run: make ${{ matrix.target }} GROUP=${{ matrix.group }}
 
+      # before the steps on the jax compilation cache, which mustn't block it
       - name: Save coverage information
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -118,6 +159,31 @@ jobs:
           path: .coverage*
           include-hidden-files: true
           if-no-files-found: error
+
+      - name: Show the use of the jax compilation cache
+        run: |
+          du -sh config/jax_cache/*
+          start="$RUNNER_TEMP/tests-start"
+          restored=$(find config/jax_cache -name '*-cache' ! -newer "$start" | wc -l)
+          used=$(find config/jax_cache -name '*-cache' ! -newer "$start" -anewer "$start" | wc -l)
+          compiled=$(find config/jax_cache -name '*-cache' -newer "$start" | wc -l)
+          echo "jax programs: $restored restored, $used of them used, $compiled compiled"
+
+      # Each run on main saves a new cache, GitHub evicts the old ones. The
+      # caches a PR saves would be visible only to that PR, so PRs don't save.
+      - name: Drop the jax programs the tests didn't use
+        if: github.ref == 'refs/heads/main'
+        # of old code or of other versions of jax, which would pile up
+        run: |
+          find config/jax_cache -type f ! -anewer "$RUNNER_TEMP/tests-start" -delete
+          find config/jax_cache -mindepth 1 -type d -empty -delete
+
+      - name: Save the jax compilation cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: config/jax_cache
+          key: ${{ steps.jax-cache.outputs.cache-primary-key }}
 
   tests-gpu:
     name: tests-gpu/${{ matrix.group }}
@@ -291,8 +357,6 @@ jobs:
 
       - name: Install uv
         uses: ./.github/actions/setup-uv
-        with:
-          cache-suffix: -${{ matrix.id }}
 
       - name: Get machine information for asv
         run: uv run --dev python -m asv machine --yes
@@ -312,6 +376,10 @@ jobs:
 
       - name: Install uv
         uses: ./.github/actions/setup-uv
+        with:
+          # this job is short, and its packages, current and old, would take a
+          # cache as big as the other two together
+          enable-cache: false
 
       - name: run IPython
         run: make ipython ARGS=config/ipython/profile_default/startup/startup.ipy

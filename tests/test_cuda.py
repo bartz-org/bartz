@@ -37,21 +37,13 @@ from jaxtyping import Array, Key
 from bartz import Bart, SparseConfig
 from bartz._jaxext import get_default_device, split
 from bartz.mcmcstep import CudaReduction, State, step
-from bartz.mcmcstep._cuda import _kernels
 from bartz.prepcovars import GivenSplitsBinner
 from tests.util import assert_allclose, assert_array_equal
 
 N = 1003
+LARGE_N = 50_021
 P = 8
 NUM_STEPS = 4
-
-CONFIGS = dict(
-    default=CudaReduction(),
-    fused=CudaReduction(fused=True),
-    general=CudaReduction(general=True),
-    parts=CudaReduction(trees=False),
-    sweep=CudaReduction(trees=False, data=False, propose=False, grow=False),
-)
 
 CASES: dict[str, dict[str, Any]] = dict(
     plain=dict(),
@@ -71,12 +63,16 @@ CASES: dict[str, dict[str, Any]] = dict(
     varprob=dict(varprob=True),
     sharded=dict(data_devices=True),
     sharded_weights=dict(data_devices=True, k=2, error_scale=True, chains=2),
+    # enough datapoints for the kernels to split them in many blocks
+    large=dict(n=LARGE_N, chains=2),
+    large_weights=dict(n=LARGE_N, k=2, missing=True, error_scale=True),
 )
 
 
 def make_state(
     key: Key[Array, ''],
     *,
+    n: int = N,
     chains: int = 1,
     k: int = 1,
     binary: bool = False,
@@ -90,7 +86,7 @@ def make_state(
 ) -> State:
     """Run a short MCMC and return its final state."""
     keys = split(key, 8)
-    n = N - N % device_count() if data_devices else N
+    n -= n % device_count() if data_devices else 0
     x = random.normal(keys.pop(), (P, n))
     y = jnp.sin(2 * x[0]) + x[1] * x[2] + 0.5 * random.normal(keys.pop(), (n,))
     kw: dict[str, Any] = {}
@@ -163,40 +159,21 @@ def assert_same_state(actual: State, desired: State) -> None:
             assert_array_equal(a, d, err_msg=str(path))
 
 
-@pytest.fixture(params=list(CASES))
-def state_and_case(request: pytest.FixtureRequest, keys: split) -> tuple[State, str]:
-    """Return an MCMC state for each case in `CASES`."""
-    return make_state(keys.pop(), **CASES[request.param]), request.param
-
-
-@pytest.mark.parametrize('name', list(CONFIGS))
-def test_step_matches_jax(
-    state_and_case: tuple[State, str], name: str, keys: split
-) -> None:
+@pytest.mark.parametrize('case', list(CASES))
+def test_step_matches_jax(case: str, keys: split) -> None:
     """Check the step with the kernels makes the same moves as the jax one."""
-    state, case = state_and_case
-    if case.startswith('sharded') and name in ('parts', 'sweep'):
-        pytest.skip('the kernels for sharded data do the whole update of the trees')
+    state = make_state(keys.pop(), **CASES[case])
     key = keys.pop()
     desired = run_steps(key, state, {})
-    before = dict(_kernels.TRACES)
-    actual = run_steps(
-        key,
-        state,
-        dict(
-            resid_reduction_config=CONFIGS[name], count_reduction_config=CONFIGS[name]
-        ),
-    )
+    config = dict(resid_reduction_config=CudaReduction())
+    actual = run_steps(key, state, config)
     assert_same_state(actual, desired)
+
+    # check the kernels are used where expected
+    ir = step.lower(key, actual).as_text()
     on_gpu = get_default_device().platform == 'gpu'
-    fallbacks = {
-        k: v - before.get(k, 0)
-        for k, v in _kernels.TRACES.items()
-        if k.startswith('fallback') and v != before.get(k, 0)
-    }
-    assert not fallbacks
-    if not on_gpu:
-        assert before == _kernels.TRACES
+    assert ('BartzGrow' in ir) == on_gpu
+    assert ('BartzGSweep' in ir) == (on_gpu and not case.startswith('sharded'))
 
 
 def test_vmap_over_data(keys: split) -> None:
@@ -207,9 +184,7 @@ def test_vmap_over_data(keys: split) -> None:
     desired = [run_steps(key, state, {}) for state in states]
     desired = tree.map(lambda *x: jnp.stack(x), *desired)
     stacked = tree.map(lambda *x: jnp.stack(x), *states)
-    config = dict(
-        resid_reduction_config=CudaReduction(), count_reduction_config=CudaReduction()
-    )
+    config = dict(resid_reduction_config=CudaReduction())
     actual = vmap(lambda state: run_steps(key, state, config))(stacked)
     assert_same_state(actual, desired)
 

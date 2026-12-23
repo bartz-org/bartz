@@ -39,27 +39,7 @@ from jax import ffi
 
 SOURCES = Path(__file__).parent / 'src'
 
-TARGETS = (
-    'BartzSum',
-    'BartzCount',
-    'BartzUpdateSum',
-    'BartzSweep',
-    'BartzGrow',
-    'BartzStep',
-    'BartzGrowW',
-    'BartzGSweep',
-    'BartzMs',
-    'BartzZ',
-    'BartzCov',
-    'BartzPropose',
-    'BartzTerms',
-    'BartzFinish',
-    'BartzWishart',
-    'BartzScatter',
-    'BartzSparse',
-    'BartzGSweepShard',
-    'BartzSweepShard',
-)
+TARGETS = ('BartzGrow', 'BartzGrowW', 'BartzGSweep')
 
 
 def toolkit_dirs() -> tuple[Path, ...]:
@@ -119,7 +99,7 @@ def build_library(archs: tuple[str, ...] | None = None) -> Path:
     ``BARTZ_NVCC``, ``nvcc`` on the path, the one jax's cuda extra installs. The
     host compiler is ``$CXX``, by default ``g++``. The library is kept in
     ``$BARTZ_CACHE_DIR``, by default ``~/.cache/bartz``; building it takes a
-    few minutes.
+    minute or so.
 
     Parameters
     ----------

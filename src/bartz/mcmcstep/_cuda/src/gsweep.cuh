@@ -23,10 +23,17 @@
  * SOFTWARE.
  */
 
-// General sweep: bartz's loop over trees as one persistent kernel,
-// like sweep.cuh, for every model the latter does not cover:
-// multivariate responses, error scales and missing values (weights on the
-// datapoints), a variable number of trees in use, half precision residuals.
+// General sweep: bartz's loop over trees as one persistent kernel, which
+// supports multivariate responses, error scales and missing values (weights on
+// the datapoints), a variable number of trees in use, half precision
+// residuals.
+//
+// The datapoints are split in blocks of threads, each of which reduces its
+// residuals into a histogram in shared memory. The blocks merge their
+// histograms in global memory, wait for each other by spinning on a counter,
+// then each accepts the move and samples the leaves on its own. The next pass
+// over the data updates the residuals while reducing them by the leaves of the
+// next tree. All the blocks have to be resident at once.
 //
 // A response has K components; the per-leaf reduction then has K sums, kept
 // in K slots of the same lane-private shared-memory histogram. With weights
@@ -42,7 +49,6 @@
 #include <cuda_runtime.h>
 
 #include "kernels.h"
-#include "box.cuh"
 
 namespace bartz {
 
@@ -124,6 +130,16 @@ __device__ __forceinline__ void st8(__half* p, float* v) {
     for (int k = 0; k < 8; ++k) p[k] = h[k];
   }
 }
+// Eight consecutive one-byte values, from the aligned words they span.
+__device__ __forceinline__ uint64_t load_leaves8(const uint8_t* p) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  const unsigned shift = unsigned(addr & 7) * 8;
+  const uint64_t* w = reinterpret_cast<const uint64_t*>(addr - (addr & 7));
+  uint64_t x = w[0];
+  if (shift) x = (x >> shift) | (w[1] << (64 - shift));
+  return x;
+}
+
 __device__ __forceinline__ void ldi8(const uint8_t* p, unsigned* b) {
   const uint64_t x = load_leaves8(p);
   for (int k = 0; k < 8; ++k) b[k] = unsigned(x >> (8 * k)) & 0xffu;
@@ -416,13 +432,8 @@ __global__ void gsweep_kernel(GSweepArgs a) {
       __syncthreads();
     }
 
-    if (a.ndev > 1)
-      box_exchange(a.box + int64_t(row) * a.box_stride, a.inbox, a.relay,
-                   int64_t(row) * 2 * a.ndev * LK, a.ndev, a.dev, t,
-                   shared ? gsum : ssum, ssum, LK, writer);
-
     // ---- per-tree math, evaluated identically by every block
-    const float* sums = shared && a.ndev <= 1 ? gsum : ssum;
+    const float* sums = shared ? gsum : ssum;
     const float* tt = a.tree_terms + bt * TT;
     if (tid == 0) {
       const float* lrt = tt + kGHeader;  // [3, K, K]

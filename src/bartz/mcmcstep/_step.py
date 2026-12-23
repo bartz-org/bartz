@@ -123,12 +123,8 @@ def step(key: Key[Array, ''], state: State) -> State:
     """
     keys = split(key, 5)
 
-    config = data_config(state)
-    if config is None:
-        state = step_resid_inexact_integral(state)
-        state = step_z(keys.pop(), state)
-    else:
-        state = config._pre(keys.pop(), state)  # noqa: SLF001
+    state = step_resid_inexact_integral(state)
+    state = step_z(keys.pop(), state)
     state = step_trees(keys.pop(), state)
 
     state = step_sum_trees_prior_cov_inv(keys.pop(), state)
@@ -140,15 +136,6 @@ def step(key: Key[Array, ''], state: State) -> State:
 def cuda_config(config: ReductionConfig) -> CudaReduction | None:
     """Return `config` if it asks for the CUDA kernels and they can run."""
     if isinstance(config, CudaReduction) and default_backend() == 'gpu':
-        return config
-    else:
-        return None
-
-
-def data_config(state: State) -> CudaReduction | None:
-    """Return the config of the kernels for the updates other than the trees, if any."""
-    config = cuda_config(state.config.resid_reduction_config)
-    if config is not None and config.data and config._can_data(state):  # noqa: SLF001
         return config
     else:
         return None
@@ -221,16 +208,8 @@ def step_trees(key: Key[Array, ''], state: State) -> State:
     -----
     This function zeroes the proposal counters.
     """
-    config = cuda_config(state.config.resid_reduction_config)
-    if config is not None and config.trees and config._can_step_trees(state):  # noqa: SLF001
-        return config._step_trees(key, state)  # noqa: SLF001
     keys = split(key)
-    if (
-        config is not None and config.propose and config._can_propose(state.forest)  # noqa: SLF001
-    ):
-        moves = config._propose(keys.pop(), state.forest)  # noqa: SLF001
-    else:
-        moves = propose_moves(keys.pop(), state.forest)
+    moves = propose_moves(keys.pop(), state.forest)
     return accept_moves_and_sample_leaves(keys.pop(), state, moves)
 
 
@@ -265,13 +244,8 @@ def accept_moves_and_sample_leaves(
     A new (valid) BART mcmc state.
     """
     keys = split(key)
-    config = cuda_config(state.config.resid_reduction_config)
-    if config is not None and config.fused and config._can_fuse(state):  # noqa: SLF001
-        # a kernel does everything in one pass over the data
-        state, moves = config._accept_moves(keys.pop(), keys.pop(), state, moves)  # noqa: SLF001
-    else:
-        pso = accept_moves_parallel_stage(keys.pop(), state, moves)
-        state, moves = accept_moves_sequential_stage(keys.pop(), pso)
+    pso = accept_moves_parallel_stage(keys.pop(), state, moves)
+    state, moves = accept_moves_sequential_stage(keys.pop(), pso)
     return accept_moves_final_stage(state, moves)
 
 
@@ -440,8 +414,11 @@ def accept_moves_parallel_stage(
     # apply the prunes pending from the previous step to the leaf indices,
     # then, where the new move is grow, modify the state like the move was
     # accepted; update the related caches at the leaves involved in the moves
-    if can_grow(state):
-        updated = grow_leaf_indices_and_counts(state, moves)
+    config = grow_config(state)
+    if config is not None:
+        updated = LeafIndicesAndRelatedCaches(
+            **config._grow(state, moves)  # noqa: SLF001
+        )
     else:
         updated = update_leaf_indices_and_related_caches(state, moves)
     state = replace(
@@ -721,25 +698,11 @@ def update_leaf_indices_and_related_caches(
 
 def grow_config(state: State) -> CudaReduction | None:
     """Return the config of the kernel that updates the leaf indices, if any."""
-    configs = (state.config.count_reduction_config, state.config.resid_reduction_config)
-    for config in map(cuda_config, configs):
-        if config is not None and config.grow and config._can_grow(state):  # noqa: SLF001
-            return config
-    return None
-
-
-def can_grow(state: State) -> bool:
-    """Whether a kernel updates the leaf indices."""
-    return grow_config(state) is not None
-
-
-def grow_leaf_indices_and_counts(
-    state: State, moves: Moves
-) -> LeafIndicesAndRelatedCaches:
-    """Implement `update_leaf_indices_and_related_caches` with a kernel."""
-    config = grow_config(state)
-    assert config is not None
-    return LeafIndicesAndRelatedCaches(**config._grow(state, moves))  # noqa: SLF001
+    config = cuda_config(state.config.resid_reduction_config)
+    if config is not None and config._can_grow(state):  # noqa: SLF001
+        return config
+    else:
+        return None
 
 
 @vmap
@@ -1667,7 +1630,7 @@ def sweep_config(
 ) -> CudaReduction | None:
     """Return the config of the kernel that runs the loop over trees, if any."""
     config = cuda_config(at.resid_reduction_config)
-    if config is not None and config.sweep and config._can_sweep(pso, at):  # noqa: SLF001
+    if config is not None and config._can_sweep(pso, at):  # noqa: SLF001
         return config
     else:
         return None
@@ -2401,21 +2364,18 @@ def _step_error_cov_inv_mv(key: Key[Array, ''], state: State) -> State:
     # keep the residuals in their stored (narrow) dtype and resid_unit units;
     # the reduction accumulates in float32 and its (k, k) result is rescaled to
     # data units, so no n-sized float32 array is ever materialized
-    config = data_config(state)
+    resid = state.resid
+    if state.inv_sdev_scale is not None:
+        resid *= state.inv_sdev_scale
 
     # unit of the stored precision-scaled residuals: `resid` is in `resid_unit`
     # units and `inv_sdev_scale` in `inv_sdev_unit` units (1 without error
     # scales, per-component with 2-D `inv_sdev_scale`)
     scale = state.resid_unit * state.inv_sdev_unit
 
-    if config is None:
-        resid = state.resid
-        if state.inv_sdev_scale is not None:
-            resid *= state.inv_sdev_scale
-        rrt = jnp.einsum('an,bn->ab', resid, resid, preferred_element_type=jnp.float32)
-    else:
-        return config._error_cov(key, state, True)  # noqa: SLF001
-    rrt *= jnp.outer(scale, scale)
+    rrt = jnp.einsum(
+        'an,bn->ab', resid, resid, preferred_element_type=jnp.float32
+    ) * jnp.outer(scale, scale)
     if state.config.data_sharded:
         rrt = lax.psum(rrt, 'data')
 
@@ -2433,20 +2393,15 @@ def _step_error_cov_inv_diag(key: Key[Array, ''], state: State) -> State:
     # keep the residuals in their stored (narrow) dtype and resid_unit units;
     # the reduction accumulates in float32 and its small result is rescaled to
     # data units, so no n-sized float32 array is ever materialized
-    config = data_config(state)
+    resid = state.resid
+    if state.inv_sdev_scale is not None:
+        resid *= state.inv_sdev_scale
 
     # `resid` is stored in `resid_unit` units and `inv_sdev_scale` in
     # `inv_sdev_unit` units (1 without error scales)
-    if config is None:
-        resid = state.resid
-        if state.inv_sdev_scale is not None:
-            resid *= state.inv_sdev_scale
-        norm2 = jnp.einsum(
-            '...n,...n->...', resid, resid, preferred_element_type=jnp.float32
-        )
-    else:
-        return config._error_cov(key, state, False)  # noqa: SLF001
-    norm2 *= jnp.square(state.resid_unit * state.inv_sdev_unit)
+    norm2 = jnp.einsum(
+        '...n,...n->...', resid, resid, preferred_element_type=jnp.float32
+    ) * jnp.square(state.resid_unit * state.inv_sdev_unit)
     if state.config.data_sharded:
         norm2 = lax.psum(norm2, 'data')
 
@@ -2525,11 +2480,8 @@ def leaf_scatter(
 def step_sum_trees_prior_cov_inv(key: Key[Array, ''], state: State) -> State:
     """MCMC-update the sum of trees prior precision from its conjugate posterior, if it has a prior."""
     prior = state.forest.sum_trees_prior_cov_inv
-    config = data_config(state)
     if prior.nu is None:
         return state
-    elif config is not None and config._can_tree_prior(state.forest):  # noqa: SLF001
-        return config._tree_prior(key, state)  # noqa: SLF001
     else:
         count, scatter = leaf_scatter(state.forest)
         # the precision of a leaf is the one of the sum times the trees in use
@@ -3189,13 +3141,6 @@ def step_sparse(key: Key[Array, ''], state: State) -> State:
     -------
     Updated BART state with re-sampled `log_s` and `theta`.
     """
-    config = data_config(state)
-    if (
-        config is not None
-        and state.forest.sparsity.log_s is not None
-        and config._can_sparse(state)  # noqa: SLF001
-    ):
-        return config._sparse(key, state)  # noqa: SLF001
     if state.config.sparse_on_at is not None:
         state = lax.cond(
             state.config.steps_done < state.config.sparse_on_at,

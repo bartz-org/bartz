@@ -130,23 +130,22 @@ jobs:
       # day or than the file's last change (the relatime mount option), so
       # setting it to 1970 shows later which files the tests read.
       - name: Mark the jax compilation cache as unread
-        id: mark
         run: |
           mkdir -p config/jax_cache
           find config/jax_cache -type f -exec touch -a -d @0 {} +
           touch "$RUNNER_TEMP/tests-start"
           # without the relatime behavior, as with the noatime mount option,
-          # the used programs would look unused, so don't save then
+          # the used programs would look unused and get dropped
           probe=$(mktemp -p config/jax_cache)
           echo probe > "$probe"
           touch -a -d @0 "$probe"
-          cat "$probe"
-          if [ "$(stat -c %X "$probe")" != 0 ]; then
-            echo "atime-works=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::reading a file doesn't update its access time, so the jax compilation cache won't be saved"
-          fi
+          cat "$probe" > /dev/null
+          atime=$(stat -c %X "$probe")
           rm "$probe"
+          if [ "$atime" = 0 ]; then
+            echo "::error::reading a file doesn't update its access time, which the jax cache steps rely on"
+            exit 1
+          fi
 
       - name: Run unit tests
         timeout-minutes: 60
@@ -173,14 +172,14 @@ jobs:
       # Each run on main saves a new cache, GitHub evicts the old ones. The
       # caches a PR saves would be visible only to that PR, so PRs don't save.
       - name: Drop the jax programs the tests didn't use
-        if: github.ref == 'refs/heads/main' && steps.mark.outputs.atime-works == 'true'
+        if: github.ref == 'refs/heads/main'
         # of old code or of other versions of jax, which would pile up
         run: |
           find config/jax_cache -type f ! -anewer "$RUNNER_TEMP/tests-start" -delete
           find config/jax_cache -mindepth 1 -type d -empty -delete
 
       - name: Save the jax compilation cache
-        if: github.ref == 'refs/heads/main' && steps.mark.outputs.atime-works == 'true'
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: config/jax_cache

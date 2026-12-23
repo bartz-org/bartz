@@ -80,6 +80,7 @@ help:
 	@echo '- tests-gpu: like `tests` but on gpu'
 	@echo '- tests-gpu-old: like `tests-old` but on gpu'
 	@echo '- tests-modal: like `tests-gpu` but on a cloud gpu with Modal'
+	@echo "- ptx: compile the CUDA kernels to PTX, to do after changing them (on linux, no gpu needed)"
 	@echo "- docs: build html documentation"
 	@echo "- docs-latest: build html documentation for latest release"
 	@echo "- covreport: build html coverage report"
@@ -233,6 +234,13 @@ tests-gpu-old:
 .PHONY: tests-modal
 tests-modal:
 	uv run --frozen --isolated --only-group modal python config/modal_tests.py --group="$$GROUP" --args="$$ARGS" $(if $(GPU),--gpu=$(GPU))
+
+
+################# CUDA KERNELS #################
+
+.PHONY: ptx
+ptx:
+	uv run --no-project --python='>=3.11' --with=nvidia-cuda-nvrtc-cu12==12.0.140 python -m config.compile_cuda $(ARGS)
 
 
 ################# DOCS #################

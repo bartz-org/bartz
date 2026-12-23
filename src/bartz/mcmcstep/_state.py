@@ -82,6 +82,7 @@ from bartz.mcmcstep._reduction import (
     AutoBatchedReduction,
     AutoOneHotOrPopcountReduction,
     AutoOneHotReduction,
+    CudaReduction,
     ReductionConfig,
 )
 from bartz.npz import serializable
@@ -2366,7 +2367,7 @@ def shard_map_state(
             mesh=mesh,
             in_specs=(key_spec, state_specs),
             out_specs=state_specs,
-            **get_shard_map_patch_kwargs(),
+            **get_shard_map_patch_kwargs(state.config),
         )
         return mapped(key, state)
 
@@ -2440,12 +2441,17 @@ class ShardMapPatchKwargs(TypedDict, total=False):
     check_vma: bool
 
 
-def get_shard_map_patch_kwargs() -> ShardMapPatchKwargs:
+def get_shard_map_patch_kwargs(config: StepConfig) -> ShardMapPatchKwargs:
     # bug: jax 0.8.1-0.8.2: vmap(shard_map(psum)), jax#34249; the
     # jax_disable_vmap_shmap_error config did not work.
 
-    # WORKAROUND(jax<=0.8.2): remove this whole function when jax > 0.8.2
+    # WORKAROUND(jax<=0.8.2): remove the check on the version when jax > 0.8.2
     buggy = ('0.8.1', '0.8.2')
-    if jax.__version__ in buggy:
+
+    # jax does not mark the arrays written by PTX kernels as varying across
+    # devices, so it would complain about using them as such
+    has_kernels = isinstance(config.resid_reduction_config, CudaReduction)
+
+    if jax.__version__ in buggy or has_kernels:
         return {'check_vma': False}
     return {}

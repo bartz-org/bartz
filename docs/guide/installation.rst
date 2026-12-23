@@ -55,7 +55,7 @@ The CUDA version can be read from the output of the command, e.g., :code:`nvidia
 CUDA kernels
 ------------
 
-On NVIDIA GPUs, the heaviest parts of the MCMC can run with custom CUDA kernels in place of the jax implementation, which is up to about twice as fast:
+On NVIDIA GPUs, the heaviest parts of the MCMC can run with custom CUDA kernels in place of the jax implementation, which is typically 1.5 to 3 times as fast:
 
 .. code-block:: python
 
@@ -64,4 +64,4 @@ On NVIDIA GPUs, the heaviest parts of the MCMC can run with custom CUDA kernels 
 
     bart = Bart(X, y, init_kw=dict(resid_reduction_config=CudaReduction()))
 
-The kernels are compiled the first time they are used, which takes a minute or so, and cached. This requires a C++ compiler (e.g., :code:`g++`) and the CUDA compiler :code:`nvcc`; the :code:`cuda13` extra installs the latter, while with :code:`cuda12` it comes with the CUDA toolkit. See `bartz.mcmcstep.build_library`.
+This requires jax 0.12.1 or later, and nothing else to install. If the kernels do not support the configuration, the jax implementation is used. See `bartz.mcmcstep.CudaReduction`.

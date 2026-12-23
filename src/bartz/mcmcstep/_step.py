@@ -27,10 +27,11 @@
 import math
 from dataclasses import replace
 from functools import partial
+from types import ModuleType
 from typing import Literal
 
 from equinox import AbstractVar
-from jax import default_backend, lax, named_call, random, tree, vmap
+from jax import lax, named_call, random, tree, vmap
 from jax import numpy as jnp
 from jax.nn import log_softmax
 from jax.scipy.special import logsumexp
@@ -67,10 +68,10 @@ from bartz._jaxext import (
 )
 from bartz._jaxext.random import categorical, loggamma, poisson
 from bartz.grove import is_leaf_used, node_to_leaf_index, var_histogram
-from bartz.mcmcstep._cuda import CudaReduction
 from bartz.mcmcstep._moves import Moves, propose_moves, split_range
 from bartz.mcmcstep._reduction import (
     AutoOneHotOrPopcountReduction,
+    CudaReduction,
     PopcountReduction,
     ReductionConfig,
 )
@@ -131,14 +132,6 @@ def step(key: Key[Array, ''], state: State) -> State:
     state = step_error_cov_inv(keys.pop(), state)
     state = step_sparse(keys.pop(), state)
     return step_config(state)
-
-
-def cuda_config(config: ReductionConfig) -> CudaReduction | None:
-    """Return `config` if it asks for the CUDA kernels and they can run."""
-    if isinstance(config, CudaReduction) and default_backend() == 'gpu':
-        return config
-    else:
-        return None
 
 
 @named_call
@@ -247,6 +240,16 @@ def accept_moves_and_sample_leaves(
     pso = accept_moves_parallel_stage(keys.pop(), state, moves)
     state, moves = accept_moves_sequential_stage(keys.pop(), pso)
     return accept_moves_final_stage(state, moves)
+
+
+def cuda_kernels(config: StepConfig) -> ModuleType | None:
+    """Return the module with the CUDA kernels if they are to be used."""
+    if isinstance(config.resid_reduction_config, CudaReduction):
+        from bartz.mcmcstep._cuda import _kernels  # noqa: PLC0415, circular
+
+        return _kernels
+    else:
+        return None
 
 
 class Counts(Module):
@@ -414,10 +417,13 @@ def accept_moves_parallel_stage(
     # apply the prunes pending from the previous step to the leaf indices,
     # then, where the new move is grow, modify the state like the move was
     # accepted; update the related caches at the leaves involved in the moves
-    config = grow_config(state)
-    if config is not None:
-        updated = LeafIndicesAndRelatedCaches(
-            **config._grow(state, moves)  # noqa: SLF001
+    kernels = cuda_kernels(state.config)
+    if kernels is not None and kernels.supported(state):
+        updated = lax.platform_dependent(
+            state,
+            moves,
+            cpu=update_leaf_indices_and_related_caches,
+            cuda=kernels.update_leaf_indices_and_related_caches,
         )
     else:
         updated = update_leaf_indices_and_related_caches(state, moves)
@@ -694,29 +700,6 @@ def update_leaf_indices_and_related_caches(
         prec_tree=caches.prec_tree,
         move_prec=caches.move_prec,
     )
-
-
-def grow_config(state: State) -> CudaReduction | None:
-    """Return the config of the kernel that updates the leaf indices, if any."""
-    config = cuda_config(state.config.resid_reduction_config)
-    if config is not None and config._can_grow(state):  # noqa: SLF001
-        return config
-    else:
-        return None
-
-
-@vmap
-def set_move_counts(
-    tree: UInt32[Array, ' max_num_leaves'], moves: Moves, right_count: UInt32[Array, '']
-) -> tuple[UInt32[Array, ' max_num_leaves'], UInt32[Array, ' 3']]:
-    """Update the cached counts given the count in the right child of a grow move."""
-    cached = tree.at[moves.lr_leaves].get(mode='fill', fill_value=0)
-    total = jnp.where(moves.grow, cached[0], cached[0] + cached[1])
-    # the children of a prune move are leaves, where the cache is valid
-    right = jnp.where(moves.grow, right_count, cached[1])
-    lr = jnp.stack([total - right, right])
-    tree = tree.at[moves.lr_leaves].set(lr)
-    return tree, jnp.concatenate([lr, total[None]])
 
 
 def cpu_at_once_is_faster(
@@ -1563,19 +1546,19 @@ def accept_moves_sequential_stage(
     unroll = pso.state.config.sequential_unroll if used_trees is None else True
     block_size = pso.state.config.sequential_block_size
 
-    config = sweep_config(pso, at)
-    if config is not None:
-        # a kernel runs the whole loop over trees
-        resid, *out = config._sweep(  # noqa: SLF001
-            pso.state.resid, at, pts, used_trees
+    kernels = cuda_kernels(pso.state.config)
+    if kernels is not None and kernels.loop_supported(pso.state):
+        cuda_loop = kernels.loop_over_trees
+    else:
+        cuda_loop = partial(
+            loop_over_trees,
+            unroll=unroll,
+            # the gpu takes larger blocks (4 instead of 2) because it checks
+            # the loop condition from the host. Higher than 2 is not reliable
+            # on cpu, sometimes it's much slower. Probably bad xla:cpu as
+            # usual.
+            block_size=4 if block_size is None else block_size,
         )
-        acc, to_prune, leaf_tree, log_lk_ratio = out[1], out[2], out[0], out[3]
-        if not at.save_ratios:
-            log_lk_ratio = None
-        pertree_out = SeqStageOutPerTree(
-            acc=acc, to_prune=to_prune, leaf_tree=leaf_tree, log_lk_ratio=log_lk_ratio
-        )
-        return finish_sequential_stage(pso, resid, pertree_out, order)
 
     # Invoke the loop over trees differently depending on the device type. Both
     # the cpu and cuda branch are traced by jax, but only one is compiled by
@@ -1611,39 +1594,9 @@ def accept_moves_sequential_stage(
             # across the loop boundary.
             in_place=lambda _resid, at, _pts, _used_trees: at.leaf_indices,
         ),
-        cuda=partial(
-            loop_over_trees,
-            unroll=unroll,
-            # the gpu takes larger blocks (4 instead of 2) because it checks
-            # the loop condition from the host. Higher than 2 is not reliable
-            # on cpu, sometimes it's much slower. Probably bad xla:cpu as
-            # usual.
-            block_size=4 if block_size is None else block_size,
-        ),
+        cuda=cuda_loop,
     )
 
-    return finish_sequential_stage(pso, resid, pertree_out, order)
-
-
-def sweep_config(
-    pso: ParallelStageOut, at: 'SeqStageInAllTrees'
-) -> CudaReduction | None:
-    """Return the config of the kernel that runs the loop over trees, if any."""
-    config = cuda_config(at.resid_reduction_config)
-    if config is not None and config._can_sweep(pso, at):  # noqa: SLF001
-        return config
-    else:
-        return None
-
-
-def finish_sequential_stage(
-    pso: ParallelStageOut,
-    resid: Float[Array, ' n'] | Float[Array, ' k n'],
-    pertree_out: 'SeqStageOutPerTree',
-    order: UInt[Array, ' num_trees'] | None,
-) -> tuple[State, Moves]:
-    """Store the outputs of the loop over trees in the state and moves."""
-    num_trees, _ = pso.state.forest.leaf_indices.shape
     # permute back output arrays with a tree axis to storage order
     if order is not None:
         # invert the permutation with a scatter, not `argsort`: since jax

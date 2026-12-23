@@ -38,6 +38,7 @@ from bartz import Bart, SparseConfig
 from bartz._jaxext import get_default_device, split
 from bartz.mcmcstep import CudaReduction, State, step
 from bartz.prepcovars import GivenSplitsBinner
+from config.compile_cuda import CUDA_DIR, VARIANTS, digest, ptx_name
 from tests.util import assert_allclose, assert_array_equal
 
 N = 1003
@@ -54,9 +55,17 @@ CASES: dict[str, dict[str, Any]] = dict(
     weights=dict(error_scale=True, chains=2),
     missing=dict(missing=True, error_scale=True),
     used_trees=dict(init_kw=dict(used_trees=17, check_num_trees=False)),
-    float16=dict(init_kw=dict(leaf_dtype='float16', resid_dtype='float16')),
+    float32=dict(
+        error_scale=True, init_kw=dict(leaf_dtype='float32', prec_scale_dtype='float32')
+    ),
+    float16=dict(
+        error_scale=True, init_kw=dict(leaf_dtype='float16', prec_scale_dtype='float16')
+    ),
+    float16_resid=dict(init_kw=dict(resid_dtype='float16')),
     multivariate=dict(k=2),
     multivariate_weights=dict(k=3, missing=True, error_scale=True, chains=2),
+    max_components=dict(k=4, error_scale=True),
+    too_many_components=dict(k=5),
     mixed=dict(k=3, mixed=(True, False, True)),
     sparse=dict(sparse=True),
     sparse_multivariate=dict(sparse=True, k=2, error_scale=True),
@@ -170,10 +179,14 @@ def test_step_matches_jax(case: str, keys: split) -> None:
     assert_same_state(actual, desired)
 
     # check the kernels are used where expected
-    ir = step.lower(key, actual).as_text()
-    on_gpu = get_default_device().platform == 'gpu'
-    assert ('BartzGrow' in ir) == on_gpu
-    assert ('BartzGSweep' in ir) == (on_gpu and not case.startswith('sharded'))
+    unsupported = case in {'float16_resid', 'too_many_components'}
+    if unsupported or get_default_device().platform != 'gpu':
+        num_kernels = 0
+    elif case.startswith('sharded'):
+        num_kernels = 1
+    else:
+        num_kernels = 2
+    assert step.lower(key, actual).as_text().count('inline_module') == num_kernels
 
 
 def test_vmap_over_data(keys: split) -> None:
@@ -200,3 +213,17 @@ def test_empty_data(keys: split) -> None:
     assert_array_equal(
         actual._mcmc_state.forest.split_tree, desired._mcmc_state.forest.split_tree
     )
+
+
+def test_ptx_up_to_date() -> None:
+    """Check the PTX files are the ones `make ptx` would write."""
+    expected = {
+        ptx_name(kernel, macros): digest((CUDA_DIR / f'{kernel}.cu').read_text())
+        for kernel, variants in VARIANTS.items()
+        for macros in variants
+    }
+    actual = {
+        path.name: path.read_text().partition('\n')[0]
+        for path in (CUDA_DIR / 'ptx').iterdir()
+    }
+    assert actual == expected

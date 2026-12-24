@@ -296,6 +296,9 @@ ignore = [
 "{config/*,docs/*,tests/*,benchmarks/_vendor_latest_bartz.py,scripts/*}" = [
     "T201", # `print` found
 ]
+"docs/examples/*" = [
+    "ANN", # flake8-annotations. The examples shall stay simple and typing-free.
+]
 "{tests/*,benchmarks/*}" = [
     "SLF001", # Private member accessed: `*`
     "TID253", # `{module}` is banned at the module level

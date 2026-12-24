@@ -376,8 +376,8 @@ def autobatch(
     core_io_size)``.
     """
 
-    @partial(jit, static_argnames='warn_on_overflow')
-    def jitted_batched_func(*args: PyTree, warn_on_overflow: bool) -> PyTree:
+    @partial(jit, static_argnames='warning_enabled')
+    def jitted_batched_func(*args: PyTree, warning_enabled: bool) -> PyTree:
         return batched_func(
             func,
             args,
@@ -387,16 +387,17 @@ def autobatch(
             return_nbatches=return_nbatches,
             reduce_ufunc=reduce_ufunc,
             reduce_vary_axes=reduce_vary_axes,
-            warn_on_overflow=warn_on_overflow,
+            warn_on_overflow=warn_on_overflow and warning_enabled,
             result_shape_dtype=result_shape_dtype,
         )
 
     @wraps(func)
     def autobatch_wrapper(*args: PyTree) -> PyTree:
         # read the context outside of jit and pass it as static argument, or jax
-        # could reuse a trace made with the warning disabled
+        # could reuse a trace made with the warning disabled; do so even if
+        # `warn_on_overflow=False`, for the sake of any `autobatch` in `func`
         enabled = OVERFLOW_WARNING_ENABLED.get()
-        return jitted_batched_func(*args, warn_on_overflow=warn_on_overflow and enabled)
+        return jitted_batched_func(*args, warning_enabled=enabled)
 
     return autobatch_wrapper
 

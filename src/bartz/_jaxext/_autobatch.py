@@ -25,7 +25,9 @@
 """Implementation of `autobatch`."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial, wraps
 from typing import Any, Protocol, runtime_checkable
 from warnings import warn
@@ -293,6 +295,19 @@ class NotDefined:
     pass
 
 
+OVERFLOW_WARNING_ENABLED = ContextVar('OVERFLOW_WARNING_ENABLED', default=True)
+
+
+@contextmanager
+def disable_overflow_warning() -> Generator[None]:
+    """Disable the warning `autobatch` emits if it can't respect the memory limit."""
+    token = OVERFLOW_WARNING_ENABLED.set(False)
+    try:
+        yield
+    finally:
+        OVERFLOW_WARNING_ENABLED.reset(token)
+
+
 def autobatch(
     func: Callable,
     max_io_nbytes: int,
@@ -334,7 +349,8 @@ def autobatch(
         the VMA checker. Ignored unless `reduce_ufunc` is set.
     warn_on_overflow
         If True, a warning is raised if the memory limit could not be
-        respected.
+        respected. If nesting, set it only on the innermost `autobatch`, since
+        the outer ones don't know how much the inner ones reduce the size.
     result_shape_dtype
         A pytree of dummy arrays matching the expected output. If not provided,
         the function is traced an additional time to determine the output
@@ -360,9 +376,8 @@ def autobatch(
     core_io_size)``.
     """
 
-    @jit
-    @wraps(func)
-    def autobatch_wrapper(*args: PyTree) -> PyTree:
+    @partial(jit, static_argnames='warn_on_overflow')
+    def jitted_batched_func(*args: PyTree, warn_on_overflow: bool) -> PyTree:
         return batched_func(
             func,
             args,
@@ -376,7 +391,23 @@ def autobatch(
             result_shape_dtype=result_shape_dtype,
         )
 
+    @wraps(func)
+    def autobatch_wrapper(*args: PyTree) -> PyTree:
+        # read the context outside of jit and pass it as static argument, or jax
+        # could reuse a trace made with the warning disabled
+        enabled = OVERFLOW_WARNING_ENABLED.get()
+        return jitted_batched_func(*args, warn_on_overflow=warn_on_overflow and enabled)
+
     return autobatch_wrapper
+
+
+def output_structure(
+    func: Callable, args: tuple[PyTree[Array], ...]
+) -> PyTree[ShapeDtypeStruct]:
+    """Determine the output structure of `func` without running it."""
+    # if `func` uses `autobatch`, here it sees the size before batching
+    with disable_overflow_warning():
+        return eval_shape(func, *args)
 
 
 def batched_func(
@@ -395,7 +426,7 @@ def batched_func(
     """Implement the wrapper used in `autobatch`."""
     # determine the output structure of the function
     if result_shape_dtype is NotDefined:
-        example_result = eval_shape(func, *args)
+        example_result = output_structure(func, args)
     else:
         example_result = result_shape_dtype
 

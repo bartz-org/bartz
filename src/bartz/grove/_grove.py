@@ -780,7 +780,13 @@ def points_per_node_distr(
         if i in axes:
             out_dim_shift -= 1
         else:
-            batched_func = autobatch(batched_func, max_io_nbytes, i, i - out_dim_shift)
+            batched_func = autobatch(
+                batched_func,
+                max_io_nbytes,
+                i,
+                i - out_dim_shift,
+                warn_on_overflow=batched_func is func,  # innermost
+            )
     assert out_dim_shift == 0
 
     return batched_func(var_tree, split_tree)

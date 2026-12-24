@@ -887,3 +887,11 @@ class TestEvaluateTrace:
         with pytest.warns(UserWarning, match='max_io_nbytes'):
             looped = evaluate_trace(X, trace, test_points=mode, max_io_nbytes=1)
         assert_close_matrices(looped, base, rtol=1e-5)
+
+    def test_feasible_budget_does_not_warn(self, keys: split) -> None:
+        """A budget that requires all the loops, but can be respected, is silent."""
+        trace = self._trace(keys, 4, None, None)
+        X = _eval_test_points()
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            evaluate_trace(X, trace, test_points='autobatch', max_io_nbytes=1000)

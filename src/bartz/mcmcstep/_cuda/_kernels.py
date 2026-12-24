@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import jax
-from jax import lax, vmap
+from jax import eval_shape, lax, vmap
 from jax import numpy as jnp
 from jax.custom_batching import custom_vmap
 from jaxtyping import Array, DTypeLike, Float, Float32, Int32, Shaped, UInt8, UInt32
@@ -67,7 +67,7 @@ def supported(state: State) -> bool:
     k = 1 if state.resid.ndim == 1 else state.resid.shape[0]
     return (
         executor is not None
-        and state.resid.size > 0
+        and min(state.resid.size, state.X.size, state.forest.leaf_indices.size) > 0
         and k <= MAX_COMPONENTS
         and state.resid.dtype == jnp.float32
         and state.forest.leaf_tree.dtype in (jnp.float16, jnp.float32)
@@ -116,8 +116,17 @@ def batch_rows(
             else:
                 return jnp.tile(x, (size, *[1] * (x.ndim - 1)))
 
-        out = func(*map(merge_axes, args, in_batched))
-        out = tuple(x.reshape(size, x.shape[0] // size, *x.shape[1:]) for x in out)
+        if size:
+            out = func(*map(merge_axes, args, in_batched))
+            out = tuple(x.reshape(size, x.shape[0] // size, *x.shape[1:]) for x in out)
+        else:
+            # jax can't launch kernels on empty arrays
+            rows = (
+                jnp.empty(x.shape[batched:], x.dtype)
+                for x, batched in zip(args, in_batched, strict=True)
+            )
+            shapes = eval_shape(func, *rows)
+            out = tuple(jnp.empty((0, *x.shape), x.dtype) for x in shapes)
         return out, (True,) * len(out)
 
     return func

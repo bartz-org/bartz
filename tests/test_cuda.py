@@ -49,8 +49,10 @@ NUM_STEPS = 4
 CASES: dict[str, dict[str, Any]] = dict(
     plain=dict(),
     chains=dict(chains=3),
+    chains_across_devices=dict(chains=4, chain_devices=True),
+    no_chains=dict(chains=0),
     random_scan=dict(init_kw=dict(random_tree_scan=True, save_ratios=True)),
-    no_quantization=dict(init_kw=dict(leaf_quantization=None)),
+    quantization=dict(k=2, init_kw=dict(leaf_quantization=8)),
     binary=dict(binary=True),
     weights=dict(error_scale=True, chains=2),
     missing=dict(missing=True, error_scale=True),
@@ -90,6 +92,7 @@ def make_state(
     missing: bool = False,
     sparse: bool = False,
     varprob: bool = False,
+    chain_devices: bool = False,
     data_devices: bool = False,
     init_kw: dict[str, Any] | None = None,
 ) -> State:
@@ -123,6 +126,7 @@ def make_state(
         y,
         num_trees=20,
         num_chains=chains,
+        num_chain_devices=min(2, device_count()) if chain_devices else None,
         maxdepth=6,
         # the sparsity updates start midway through the burn-in
         n_burn=2 if sparse else 20,
@@ -151,9 +155,7 @@ def assert_same_state(actual: State, desired: State) -> None:
     desired_dict = {k: v for k, v in vars(desired).items() if k != 'config'}
     leaves = tree.leaves_with_path(actual_dict)
     for (path, a), d in zip(leaves, tree.leaves(desired_dict), strict=True):
-        if not hasattr(a, 'dtype'):
-            assert a == d
-        elif jnp.issubdtype(a.dtype, jnp.floating):
+        if jnp.issubdtype(a.dtype, jnp.floating):
             a32, d32 = np.asarray(a, np.float32), np.asarray(d, np.float32)
             assert_allclose(
                 a32,
@@ -179,13 +181,10 @@ def test_step_matches_jax(case: str, keys: split) -> None:
     assert_same_state(actual, desired)
 
     # check the kernels are used where expected
-    unsupported = case in {'float16_resid', 'too_many_components'}
-    if unsupported or get_default_device().platform != 'gpu':
-        num_kernels = 0
-    elif case.startswith('sharded'):
-        num_kernels = 1
-    else:
-        num_kernels = 2
+    num_kernels = 2
+    num_kernels -= case.startswith('sharded')
+    num_kernels *= case not in {'no_chains', 'float16_resid', 'too_many_components'}
+    num_kernels *= get_default_device().platform == 'gpu'
     assert step.lower(key, actual).as_text().count('inline_module') == num_kernels
 
 
@@ -199,6 +198,17 @@ def test_vmap_over_data(keys: split) -> None:
     stacked = tree.map(lambda *x: jnp.stack(x), *states)
     config = dict(resid_reduction_config=CudaReduction())
     actual = vmap(lambda state: run_steps(key, state, config))(stacked)
+    assert_same_state(actual, desired)
+
+
+def test_vmap_over_keys(keys: split) -> None:
+    """Check the kernels under a vmap that does not batch the state."""
+    state = make_state(keys.pop(), chains=3)
+    step_keys = keys.pop(2)
+    desired = [run_steps(key, state, {}) for key in step_keys]
+    desired = tree.map(lambda *x: jnp.stack(x), *desired)
+    config = dict(resid_reduction_config=CudaReduction())
+    actual = vmap(lambda key: run_steps(key, state, config))(step_keys)
     assert_same_state(actual, desired)
 
 

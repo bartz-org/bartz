@@ -37,6 +37,8 @@
 //
 // Compile with C = number of weights per datapoint, possibly 0.
 
+#include "builtins.h"
+
 typedef unsigned char uint8;
 typedef unsigned short uint16;
 typedef unsigned int uint32;
@@ -98,6 +100,7 @@ struct Moves {
       const bool right = leaf == grow_right;
       count[0] += !right;
       count[1] += right;
+      #pragma unroll
       for (int c = 0; c < C; ++c) {
         const int64 j = c * n + i;
         const float wi = half_w ? half_to_float(half_w[j]) : w[j];
@@ -194,9 +197,11 @@ extern "C" __global__ void update_leaf_indices(
   }
 
   if (!m.grow) return;
+  #pragma unroll
   for (int side = 0; side < 2; ++side) {
     const uint32 count = warp_sum(m.count[side]);
     if (thread % 32 == 0 && count) atomicAdd(&counts[tree * 2 + side], count);
+    #pragma unroll
     for (int c = 0; c < C; ++c) {
       const float sum = warp_sum(m.sum[side][c]);
       if (thread % 32 == 0 && sum != 0.0f)

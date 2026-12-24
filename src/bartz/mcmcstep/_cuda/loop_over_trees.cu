@@ -43,6 +43,8 @@
 // weights on the datapoints, 1 with a scalar weight per datapoint, 2 with a
 // [K, K] matrix of weights per datapoint.
 
+#include "builtins.h"
+
 typedef unsigned char uint8;
 typedef unsigned short uint16;
 typedef unsigned int uint32;
@@ -82,13 +84,19 @@ __device__ __forceinline__ uint16 float_to_half(float x) {
   return y;
 }
 
+// Load 4 aligned floats at once. In assembly because clang would merge it with
+// the unaligned loads in `load8`, splitting it.
+__device__ __forceinline__ void load4(const float* p, float* v) {
+  const auto* global = (const __attribute__((address_space(1))) float4*)p;
+  asm("ld.global.v4.f32 {%0, %1, %2, %3}, %4;"
+      : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]) : "m"(*global));
+}
+
 // Load 8 floats, with vector loads if aligned.
 __device__ __forceinline__ void load8(const float* p, float* v) {
   if ((reinterpret_cast<uint64>(p) & 15) == 0) {
-    const float4 lo = *reinterpret_cast<const float4*>(p);
-    const float4 hi = *reinterpret_cast<const float4*>(p + 4);
-    v[0] = lo.x, v[1] = lo.y, v[2] = lo.z, v[3] = lo.w;
-    v[4] = hi.x, v[5] = hi.y, v[6] = hi.z, v[7] = hi.w;
+    load4(p, v);
+    load4(p + 4, v + 4);
   } else {
     for (int j = 0; j < 8; ++j) v[j] = p[j];
   }
@@ -148,6 +156,7 @@ struct Weights {
 __device__ __forceinline__ void solve_lower(const float* L, float* y) {
   for (int i = 0; i < K; ++i) {
     float s = y[i];
+    #pragma unroll
     for (int j = 0; j < i; ++j) s -= L[i * K + j] * y[j];
     y[i] = s / L[i * K + i];
   }
@@ -236,6 +245,7 @@ struct Pass {
       }
     }
     if (!Reduce) return;
+    #pragma unroll
     for (int c = 0; c < K; ++c) {
       if (WEIGHTS == 2) {
         v[c] = 0.0f;
@@ -264,8 +274,10 @@ struct Pass {
     }
     if (!Reduce) return;
     if (WEIGHTS == 2) {
+      #pragma unroll
       for (int c = 0; c < K; ++c) {
         for (int i = 0; i < 8; ++i) v[c][i] = 0.0f;
+        #pragma unroll
         for (int d = 0; d < K; ++d) {
           float wi[8];
           w.load8((c * K + d) * n + j, wi);
@@ -279,6 +291,7 @@ struct Pass {
       for (int c = 0; c < K; ++c)
         for (int i = 0; i < 8; ++i) v[c][i] = WEIGHTS == 1 ? x[c][i] * wi[i] : x[c][i];
     }
+    #pragma unroll
     for (int i = 0; i < 8; ++i) {
       float vi[K];
       for (int c = 0; c < K; ++c) vi[c] = v[c][i];

@@ -80,7 +80,7 @@ help:
 	@echo '- tests-gpu: like `tests` but on gpu'
 	@echo '- tests-gpu-old: like `tests-old` but on gpu'
 	@echo '- tests-modal: like `tests-gpu` but on a cloud gpu with Modal'
-	@echo "- ptx: compile the CUDA kernels to PTX, to do after changing them (on linux, no gpu needed)"
+	@echo "- ptx: compile the CUDA kernels, else done when installing if possible (needs pixi, not a gpu)"
 	@echo "- docs: build html documentation"
 	@echo "- docs-latest: build html documentation for latest release"
 	@echo "- covreport: build html coverage report"
@@ -240,7 +240,7 @@ tests-modal:
 
 .PHONY: ptx
 ptx:
-	uv run --no-project --python='>=3.11' --with=nvidia-cuda-nvrtc-cu12==12.0.140 python -m config.compile_cuda $(ARGS)
+	$(CONFIG_RUN) config.compile_cuda
 
 
 ################# DOCS #################
@@ -347,8 +347,9 @@ check-changelog:
 check-npz-frozen:
 	$(UV_RUN) python -m tests.test_npz --check-frozen
 
+# `ptx` because without pixi `uv build` would leave out the CUDA kernels.
 .PHONY: build
-build:
+build: ptx
 	# remove stale artifacts: uv publish would upload everything in dist/
 	rm -fr dist
 	uv build
@@ -391,10 +392,13 @@ check-dist:
 		echo "build with the tag in place: make version-tag build"; \
 		exit 1; }
 
+# import the package and check the CUDA kernels are in it
+export SMOKE_TEST = from bartz.mcmcstep._cuda._kernels import load_ptx; load_ptx("loop_over_trees", 1, 0)
+
 .PHONY: smoke-test
 smoke-test:
-	uv run --isolated --no-project --with dist/*.whl python -c 'import bartz'
-	uv run --isolated --no-project --with dist/*.tar.gz python -c 'import bartz'
+	uv run --isolated --no-project --with dist/*.whl python -c "$$SMOKE_TEST"
+	uv run --isolated --no-project --with dist/*.tar.gz python -c "$$SMOKE_TEST"
 
 .PHONY: upload
 upload: push-tag

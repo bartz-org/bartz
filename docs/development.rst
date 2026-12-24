@@ -86,6 +86,27 @@ To debug the documentation build, do
 
     make docs SPHINXOPTS='--fresh-env --pdb'
 
+CUDA kernels
+------------
+
+The CUDA kernels in :literal:`src/bartz/mcmcstep/_cuda` are compiled to PTX, the intermediate language of the GPU driver, when `bartz` is installed from the repository or packaged. The compiler is clang, so this works on any computer, without a GPU or the CUDA toolkit. To compile the kernels, `install pixi <https://pixi.prefix.dev/latest/#installation>`_ (for example, with Homebrew do :literal:`brew install pixi`). There's no need to install clang: `bartz` runs it through pixi, which downloads the right version on first use, and keeps it in its cache without adding it to the :literal:`PATH`.
+
+Without pixi, `bartz` is installed without the kernels, and :literal:`CudaReduction` warns and uses the jax implementation instead. This is fine to work on anything else. After installing pixi, do
+
+.. code-block:: shell
+
+    make ptx
+
+to compile the kernels. This is not needed again after changing them, because :literal:`uv run` reinstalls `bartz` if they changed, but it's a quick way to see the errors of the compiler.
+
+To run the same version of clang by hand, do
+
+.. code-block:: shell
+
+    pixi exec --spec clang-23==23.1.7 clang-23 --version
+
+The version is set in :literal:`config/compile_cuda.py`. The speed of the kernels depends on how clang optimizes them, so compare it on a GPU before changing version.
+
 Unit tests
 ----------
 

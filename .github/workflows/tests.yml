@@ -101,6 +101,12 @@ jobs:
         with:
           cache-suffix: -${{ matrix.target }}-${{ matrix.group }}
 
+      - name: Install pixi, to compile the CUDA kernels
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.87.0
+          run-install: false
+
       - name: Show runner hardware
         run: |
           nproc
@@ -313,6 +319,12 @@ jobs:
       - name: Install uv
         uses: ./.github/actions/setup-uv
 
+      - name: Install pixi, to compile the CUDA kernels
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.87.0
+          run-install: false
+
       - name: run IPython
         run: make ipython ARGS=config/ipython/profile_default/startup/startup.ipy
 
@@ -321,6 +333,9 @@ jobs:
 
       - name: Check the version is derived from git
         run: uv run --dev python -c 'import bartz; print(bartz.__version__)' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(\.dev[0-9]+\+g[0-9a-f]+)?$'
+
+      - name: Build and try the package
+        run: make build smoke-test
 
       - name: Update Python dependencies
         run: make update-python-deps

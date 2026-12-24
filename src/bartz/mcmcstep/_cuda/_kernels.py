@@ -24,13 +24,15 @@
 
 """CUDA kernels that replace the heaviest parts of the MCMC step on gpu.
 
-The kernels are shipped as PTX, compiled from the ``.cu`` files with ``make ptx``.
+The kernels are launched as PTX, compiled from the ``.cu`` files when building the
+package, see ``config/compile_cuda.py``.
 """
 
 from collections.abc import Callable, Sequence
 from functools import cache, partial
 from pathlib import Path
 from typing import Any
+from warnings import warn
 
 import jax
 from jax import eval_shape, lax, vmap
@@ -61,12 +63,28 @@ MAX_COMPONENTS = 4
 # threads per block
 BLOCK_SIZE = 256
 
+PTX_DIR = Path(__file__).parent / 'ptx'
+
+
+def compiled() -> bool:
+    """Whether the kernels were compiled when installing bartz, warn if not."""
+    if not PTX_DIR.is_dir():
+        warn(
+            'bartz was installed without the CUDA kernels, so they will not be '
+            'used. Install a release of bartz, or see "CUDA kernels" in the '
+            'development docs to compile them.'
+        )
+        return False
+    else:
+        return True
+
 
 def supported(state: State) -> bool:
     """Whether the kernels support the model and the version of jax."""
     k = 1 if state.resid.ndim == 1 else state.resid.shape[0]
     return (
         executor is not None
+        and compiled()
         and min(state.resid.size, state.X.size, state.forest.leaf_indices.size) > 0
         and k <= MAX_COMPONENTS
         and state.resid.dtype == jnp.float32
@@ -90,7 +108,7 @@ def loop_supported(state: State) -> bool:
 def load_ptx(kernel: str, *variant: int) -> str:
     """Read the PTX of a kernel."""
     name = '_'.join((kernel, *map(str, variant)))
-    return (Path(__file__).parent / 'ptx' / f'{name}.ptx').read_text()
+    return (PTX_DIR / f'{name}.ptx').read_text()
 
 
 def batch_rows(

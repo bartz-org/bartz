@@ -24,23 +24,48 @@
 
 """Compile the CUDA kernels of `bartz.mcmcstep` to PTX, the intermediate language of the driver.
 
-Requires NVIDIA's runtime compiler as python package ``nvidia-cuda-nvrtc-cu12``,
-available for Linux and Windows. No gpu or host compiler is needed.
+As a build hook of the package, this compiles the kernels if that's possible and
+they changed. As a script, it always compiles them, or fails.
+
+The compiler is clang, gotten with pixi (https://pixi.prefix.dev). There's no
+need for a gpu or the CUDA toolkit.
 """
 
 import re
+import subprocess
 from argparse import ArgumentParser
-from ctypes import CDLL, byref, c_char_p, c_size_t, c_void_p, create_string_buffer
 from hashlib import sha256
-from importlib.util import find_spec
 from itertools import product
 from pathlib import Path
+from shutil import rmtree, which
+from typing import Any
+
+from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 CUDA_DIR = Path(__file__).parents[1] / 'src' / 'bartz' / 'mcmcstep' / '_cuda'
+PTX_DIR = CUDA_DIR / 'ptx'
 
-# oldest architecture supported by jax with CUDA 13 (Turing); the driver compiles
-# the PTX for the architecture of the gpu at hand if the latter is newer
-ARCH = 'compute_75'
+# Fixed, to get the same PTX everywhere. The speed of the kernels depends on what
+# clang does with the loops, so benchmark them when changing version.
+CLANG_VERSION = '23.1.7'
+CLANG_PACKAGE = f'clang-{CLANG_VERSION.partition(".")[0]}'
+CLANG = (
+    *('pixi', 'exec', '--channel=conda-forge'),
+    *(f'--spec={CLANG_PACKAGE}=={CLANG_VERSION}', CLANG_PACKAGE),
+)
+
+CLANG_OPTIONS = (
+    *('-x', 'cuda', '-std=c++17', '-O3', '-S'),
+    # the kernels do not depend on the host, but fix it to be sure
+    '--target=x86_64-unknown-linux-gnu',
+    # only the kernels, without the CUDA toolkit
+    *('--cuda-device-only', '-nocudainc', '-nocudalib', '-nostdinc'),
+    # oldest architecture supported by jax with CUDA 13 (Turing); the driver
+    # compiles the PTX for the architecture of the gpu at hand if it's newer
+    '--offload-arch=sm_75',
+    # PTX version, supported by all the drivers for CUDA >= 12.0
+    '--cuda-feature=+ptx80',
+)
 
 # Max registers per thread. A cap is needed for two blocks of 256 threads of
 # `loop_over_trees` to always fit together in a multiprocessor.
@@ -60,80 +85,90 @@ def ptx_name(kernel: str, macros: dict[str, int]) -> str:
     return '_'.join((kernel, *map(str, macros.values()))) + '.ptx'
 
 
-def digest(source: str) -> str:
-    """Return the first line of the PTX, that identifies what it was compiled from."""
-    content = f'{ARCH} {MAX_REGISTERS} {source}'
-    return f'// compiled from {sha256(content.encode()).hexdigest()}'
+def header() -> str:
+    """Return the first line of the PTX files, that identifies their source."""
+    sources = (Path(__file__), *sorted(CUDA_DIR.glob('*.cu')), CUDA_DIR / 'builtins.h')
+    content = b''.join(path.read_bytes() for path in sources)
+    return f'// compiled from {sha256(content).hexdigest()}'
 
 
-def load_compiler() -> CDLL:
-    """Load the library with the CUDA runtime compiler."""
-    spec = find_spec('nvidia')
-    assert spec is not None, 'nvidia-cuda-nvrtc-cu12 not installed'
-    dirs = map(Path, spec.submodule_search_locations or ())
-    paths = [p for d in dirs for p in d.rglob('*nvrtc*') if is_compiler(p)]
-    (path,) = paths
-    return CDLL(str(path))
+def up_to_date() -> bool:
+    """Check if the PTX files are the ones `write_ptx` would write."""
+    expected = {
+        ptx_name(kernel, macros): header()
+        for kernel, variants in VARIANTS.items()
+        for macros in variants
+    }
+    actual = {
+        path.name: path.read_text().partition('\n')[0] for path in PTX_DIR.glob('*')
+    }
+    return actual == expected
 
 
-def is_compiler(path: Path) -> bool:
-    """Tell apart the compiler from the other files of its package."""
-    return bool(re.fullmatch(r'libnvrtc\.so\.\d+|nvrtc64_\d+_\d+\.dll', path.name))
+def clang_available() -> bool:
+    """Check if clang works, downloading it if needed."""
+    if which('pixi') is None:
+        return False
+    else:
+        return subprocess.run((*CLANG, '--version'), check=False).returncode == 0  # noqa: S603, fixed command
 
 
-def compile_to_ptx(nvrtc: CDLL, source: str, macros: dict[str, int]) -> str:
-    """Compile CUDA source code to PTX."""
-
-    def check(status: int) -> None:
-        if status:
-            size = c_size_t()
-            nvrtc.nvrtcGetProgramLogSize(program, byref(size))
-            log = create_string_buffer(size.value)
-            nvrtc.nvrtcGetProgramLog(program, log)
-            raise RuntimeError(log.value.decode())
-
-    program = c_void_p()
-    code = source.encode()
-    check(nvrtc.nvrtcCreateProgram(byref(program), code, None, 0, None, None))
-    options = ['-std=c++17', f'-arch={ARCH}']
-    options += [f'-D{name}={value}' for name, value in macros.items()]
-    array = (c_char_p * len(options))(*map(str.encode, options))
-    check(nvrtc.nvrtcCompileProgram(program, len(options), array))
-    size = c_size_t()
-    check(nvrtc.nvrtcGetPTXSize(program, byref(size)))
-    ptx = create_string_buffer(size.value)
-    check(nvrtc.nvrtcGetPTX(program, ptx))
-    nvrtc.nvrtcDestroyProgram(byref(program))
-    return ptx.value.decode()
+def compile_to_ptx(kernel: str, macros: dict[str, int]) -> str:
+    """Compile a variant of a kernel."""
+    defines = (f'-D{name}={value}' for name, value in macros.items())
+    command = (*CLANG, *CLANG_OPTIONS, *defines, f'{CUDA_DIR / kernel}.cu', '-o', '-')
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout  # noqa: S603, fixed command
 
 
-def finalize(ptx: str, source: str) -> str:
+def finalize(ptx: str) -> str:
     """Cap the registers, mark the source, and drop what's useless."""
     ptx, count = re.subn(
         r'(\.entry [^{]*)\{', rf'\1.maxnreg {MAX_REGISTERS}\n{{', ptx, count=1
     )
     assert count == 1
     lines = (re.sub(r'\s*//.*', '', line).rstrip() for line in ptx.splitlines())
-    # the kernels have no global variables, only unused constants
-    lines = (line for line in lines if line and not line.startswith('.global'))
-    return '\n'.join((digest(source), *lines, ''))
+    return '\n'.join((header(), *filter(None, lines), ''))
+
+
+def write_ptx() -> None:
+    """Write the PTX of all the variants of the kernels."""
+    files = {
+        ptx_name(kernel, macros): finalize(compile_to_ptx(kernel, macros))
+        for kernel, variants in VARIANTS.items()
+        for macros in variants
+    }
+    rmtree(PTX_DIR, ignore_errors=True)
+    PTX_DIR.mkdir()
+    for name, ptx in files.items():
+        (PTX_DIR / name).write_text(ptx)
+
+
+class CudaBuildHook(BuildHookInterface):
+    """Put the PTX files in the package, compiling them if needed and possible."""
+
+    def initialize(self, version: str, build_data: dict[str, Any]) -> None:  # noqa: ARG002
+        if up_to_date():
+            pass
+        elif clang_available():
+            write_ptx()
+        else:
+            # outdated kernels could be launched with the wrong arguments
+            rmtree(PTX_DIR, ignore_errors=True)
+            self.app.display_warning(
+                'building without the CUDA kernels, could not run clang with pixi'
+            )
+        # include them although git ignores them
+        path = PTX_DIR.relative_to(self.root).as_posix()
+        build_data['artifacts'].append(f'/{path}/*.ptx')
 
 
 def main() -> None:
-    """Write the PTX of all the variants of the kernels."""
-    parser = ArgumentParser(description=__doc__)
-    parser.add_argument(
-        '--out', type=Path, default=CUDA_DIR / 'ptx', help='output directory'
-    )
-    args = parser.parse_args()
-    args.out.mkdir(exist_ok=True)
-    nvrtc = load_compiler()
-    for kernel, variants in VARIANTS.items():
-        source = (CUDA_DIR / f'{kernel}.cu').read_text()
-        for macros in variants:
-            path = args.out / ptx_name(kernel, macros)
-            path.write_text(finalize(compile_to_ptx(nvrtc, source, macros), source))
-            print(path)
+    parser = ArgumentParser(description='Compile the CUDA kernels to PTX.')
+    parser.parse_args()
+    if not clang_available():
+        parser.error('could not run clang with pixi, see https://pixi.prefix.dev')
+    write_ptx()
+    print(f'Written {PTX_DIR}')
 
 
 if __name__ == '__main__':

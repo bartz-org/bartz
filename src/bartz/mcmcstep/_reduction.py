@@ -780,7 +780,8 @@ class CudaReduction(ReductionConfig):
     and `Forest.leaf_indices` in uint8, and up to 4 outcome components. The one
     for the loop does not support sharding the datapoints across devices. Where
     a kernel is not supported, the usual implementation is used, summing the
-    residuals with `fallback`.
+    residuals with `fallback`. This is also the case if bartz was installed from
+    source without compiling the kernels, with a warning.
 
     Do not use the kernels on a gpu shared between processes with NVIDIA's
     Multi-Process Service (MPS), they could hang.

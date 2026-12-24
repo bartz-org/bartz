@@ -29,6 +29,9 @@ conda deactivate
 cd /workspace/bartz
 EOF
 
+# install pixi, to compile the CUDA kernels when installing bartz
+curl -fsSL https://pixi.sh/install.sh | PIXI_BIN_DIR=/usr/local/bin PIXI_NO_PATH_UPDATE=1 bash
+
 # install the python env
 make setup
 

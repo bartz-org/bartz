@@ -66,15 +66,20 @@ __version__ = {version!r}
 __version_info__ = {version_tuple!r}
 '''
 
+# compile the CUDA kernels
+[tool.hatch.build.hooks.custom]
+path = "config/compile_cuda.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/bartz"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src/bartz"]
+only-include = ["src/bartz", "config/compile_cuda.py"]
 
 [dependency-groups]
-# deps of the config/ scripts, run standalone by `make update-python-deps`
-config = ["packaging>=25.0"]
+# deps of the config/ scripts, run standalone by `make update-python-deps` and
+# `make ptx`
+config = ["hatchling>=1.27", "packaging>=25.0"]
 # the Modal client, run standalone by `make tests-modal`
 modal = ["modal>=1.2.4", "setuptools-scm>=9.2.2"]
 dev = [
@@ -167,10 +172,15 @@ local = [
 [tool.uv]
 
 # rebuild the git-derived version on new commits/tags; needs uv >= 0.11.20 to
-# work in worktrees (uv#19706).
+# work in worktrees (uv#19706). Recompile the CUDA kernels when they change or
+# their PTX is deleted.
 cache-keys = [
     { file = "pyproject.toml" },
     { git = { commit = true, tags = true } },
+    { file = "config/compile_cuda.py" },
+    { file = "src/bartz/mcmcstep/_cuda/*.cu" },
+    { file = "src/bartz/mcmcstep/_cuda/*.h" },
+    { dir = "src/bartz/mcmcstep/_cuda/ptx" },
 ]
 
 # dependency cooldown: exclude versions newer than this from resolution.

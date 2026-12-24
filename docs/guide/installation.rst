@@ -64,4 +64,4 @@ On NVIDIA GPUs, the heaviest parts of the MCMC can run with custom CUDA kernels 
 
     bart = Bart(X, y, init_kw=dict(resid_reduction_config=CudaReduction()))
 
-This requires jax 0.12.1 or later, and nothing else to install. If the kernels do not support the configuration, the jax implementation is used. See `bartz.mcmcstep.CudaReduction`.
+This requires jax 0.12.1 or later. The releases of `bartz` come with the kernels already compiled; to compile them when installing the development version, first install `pixi <https://pixi.prefix.dev/latest/#installation>`_, which `bartz` uses to download the compiler. If the kernels do not support the configuration, the jax implementation is used. See `bartz.mcmcstep.CudaReduction`.

@@ -37,8 +37,9 @@ from jaxtyping import Array, Key
 from bartz import Bart, SparseConfig
 from bartz._jaxext import get_default_device, split
 from bartz.mcmcstep import CudaReduction, State, step
+from bartz.mcmcstep._cuda import _kernels
 from bartz.prepcovars import GivenSplitsBinner
-from config.compile_cuda import CUDA_DIR, VARIANTS, digest, ptx_name
+from config.compile_cuda import up_to_date
 from tests.util import assert_allclose, assert_array_equal
 
 N = 1003
@@ -225,15 +226,16 @@ def test_empty_data(keys: split) -> None:
     )
 
 
+def test_not_compiled(keys: split, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the kernels are not used if they were not compiled."""
+    state = make_state(keys.pop())
+    monkeypatch.setattr(_kernels, 'executor', object())  # missing with old jax
+    monkeypatch.setattr(_kernels, 'PTX_DIR', _kernels.PTX_DIR / 'missing')
+    with pytest.warns(UserWarning, match='without the CUDA kernels'):
+        assert not _kernels.supported(state)
+
+
+@pytest.mark.skipif(not _kernels.PTX_DIR.is_dir(), reason='kernels not compiled')
 def test_ptx_up_to_date() -> None:
-    """Check the PTX files are the ones `make ptx` would write."""
-    expected = {
-        ptx_name(kernel, macros): digest((CUDA_DIR / f'{kernel}.cu').read_text())
-        for kernel, variants in VARIANTS.items()
-        for macros in variants
-    }
-    actual = {
-        path.name: path.read_text().partition('\n')[0]
-        for path in (CUDA_DIR / 'ptx').iterdir()
-    }
-    assert actual == expected
+    """Check that installing bartz compiled the current version of the kernels."""
+    assert up_to_date()

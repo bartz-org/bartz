@@ -3645,6 +3645,8 @@ def test_no_recompilation_no_tracing(bkw: BartKW) -> None:
         # no callback because all our callbacks use `jax.debug.callback` which
         # blocks the jit fast path which `no_tracing` counts as tracing
         run_mcmc_kw=dict(bkw.kw.get('run_mcmc_kw', {}), callback=None),
+        # no CUDA kernels because they block the jit fast path as well
+        init_kw=dict(bkw.kw.get('init_kw', {}), cuda_impl='jax'),
     )
 
     # Clear the jax caches to avoid interactions with previous tests. This test

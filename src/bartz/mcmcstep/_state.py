@@ -1136,11 +1136,11 @@ def init(
         Computational performance parameter, a divisor of `num_trees`. See
         `StepConfig.parallel_block_size`.
     cuda_impl
-        How to run the heaviest parts of the MCMC step on NVIDIA GPUs: with
-        custom CUDA kernels (``'kernels'``), which are typically 1.5 to 3 times
-        as fast, or like on other devices (``'jax'``). The default ``'auto'``
-        uses the kernels if possible. The samples are the same up to numerical
-        error.
+        How to run the heaviest parts of the MCMC step on NVIDIA GPUs: with jax
+        like on other devices (``'jax'``), or with custom CUDA kernels
+        (``'kernels'``), which are typically 1.5 to 3 times as fast. The default
+        ``'auto'`` uses the kernels if possible. The samples are the same up to
+        numerical error.
 
         The kernels require jax >= 0.12.1, and support up to 4 outcome
         components, up to 8 tree levels, `X` in uint8, `resid_dtype` float32,

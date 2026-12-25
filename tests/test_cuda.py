@@ -53,6 +53,14 @@ NUM_STEPS = 4
 
 CudaImpl = Literal['auto', 'jax', 'kernels']
 
+KERNELS_AVAILABLE = _wrappers.executor is not None and _wrappers.PTX_DIR.is_dir()
+
+# how to use the kernels, if available. It is not 'auto' because that would not
+# even trace them on cpu.
+KERNELS: CudaImpl = 'kernels' if KERNELS_AVAILABLE else 'auto'
+
+UNSUPPORTED_CASES = {'float16_resid', 'too_many_components'}
+
 CASES: dict[str, dict[str, Any]] = dict(
     plain=dict(),
     chains=dict(chains=3),
@@ -188,13 +196,13 @@ def test_step_matches_jax(case: str, keys: split) -> None:
     state = make_state(keys.pop(), **CASES[case])
     key = keys.pop()
     desired = run_steps(key, state, 'jax')
-    actual = run_steps(key, state, 'auto')
+    actual = run_steps(key, state, 'auto' if case in UNSUPPORTED_CASES else KERNELS)
     assert_same_state(actual, desired)
 
     # check the kernels are used where expected
     num_kernels = 2
     num_kernels -= case.startswith('sharded')
-    num_kernels *= case not in {'no_chains', 'float16_resid', 'too_many_components'}
+    num_kernels *= case not in {'no_chains', *UNSUPPORTED_CASES}
     num_kernels *= get_default_device().platform == 'gpu'
     assert step.lower(key, actual).as_text().count('inline_module') == num_kernels
 
@@ -207,7 +215,7 @@ def test_vmap_over_data(keys: split) -> None:
     desired = [run_steps(key, state, 'jax') for state in states]
     desired = tree.map(lambda *x: jnp.stack(x), *desired)
     stacked = tree.map(lambda *x: jnp.stack(x), *states)
-    actual = vmap(lambda state: run_steps(key, state, 'auto'))(stacked)
+    actual = vmap(lambda state: run_steps(key, state, KERNELS))(stacked)
     assert_same_state(actual, desired)
 
 
@@ -217,7 +225,7 @@ def test_vmap_over_keys(keys: split) -> None:
     step_keys = keys.pop(2)
     desired = [run_steps(key, state, 'jax') for key in step_keys]
     desired = tree.map(lambda *x: jnp.stack(x), *desired)
-    actual = vmap(lambda key: run_steps(key, state, 'auto'))(step_keys)
+    actual = vmap(lambda key: run_steps(key, state, KERNELS))(step_keys)
     assert_same_state(actual, desired)
 
 
@@ -245,7 +253,7 @@ def test_bcf_matches_jax(keys: split) -> None:
     assert state is not None
     key = keys.pop()
     desired = run_steps(key, state, 'jax', step_bcf)
-    actual = run_steps(key, state, 'auto', step_bcf)
+    actual = run_steps(key, state, KERNELS, step_bcf)
     assert_same_state(actual, desired)
 
 
@@ -260,14 +268,16 @@ def with_cuda_impl(state: State, cuda_impl: CudaImpl) -> State:
     return replace(state, config=replace(state.config, cuda_impl=cuda_impl))
 
 
-@pytest.mark.skipif(
-    _wrappers.executor is None or not _wrappers.PTX_DIR.is_dir(),
-    reason='kernels not available',
-)
-def test_cuda_impl(small_state: State) -> None:
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason='kernels not available')
+@pytest.mark.parametrize('has_gpu', [True, False])
+def test_cuda_impl(
+    has_gpu: bool, small_state: State, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Check `cuda_impl` determines whether the kernels are used."""
+    backends = {'cuda': None} if has_gpu else {}
+    monkeypatch.setattr(_wrappers, 'backends', lambda: backends)
     assert not _wrappers.use_kernels(with_cuda_impl(small_state, 'jax'))
-    assert _wrappers.use_kernels(with_cuda_impl(small_state, 'auto'))
+    assert _wrappers.use_kernels(with_cuda_impl(small_state, 'auto')) == has_gpu
     assert _wrappers.use_kernels(with_cuda_impl(small_state, 'kernels'))
 
     resid = small_state.resid.astype(jnp.float16)

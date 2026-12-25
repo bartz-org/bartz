@@ -24,7 +24,7 @@
  */
 
 // The loop over trees of the MCMC step, for all the trees in one launch. See
-// `launch_loop_over_trees` in `_kernels.py` for the launch.
+// `launch_loop_over_trees` in `_wrappers.py` for the launch.
 //
 // The datapoints are split between blocks of threads. For each tree, a block
 //

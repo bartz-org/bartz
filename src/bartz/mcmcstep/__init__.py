@@ -61,7 +61,6 @@ Configurations for the per-leaf scatter-add reductions, to pass to `init`.
     AutoOneHotReduction
     PopcountReduction
     AutoOneHotOrPopcountReduction
-    CudaReduction
 """
 
 # ruff: noqa: F401
@@ -71,7 +70,6 @@ from bartz.mcmcstep._reduction import (
     AutoOneHotOrPopcountReduction,
     AutoOneHotReduction,
     BatchedReduction,
-    CudaReduction,
     OneHotReduction,
     PopcountReduction,
     ReductionConfig,

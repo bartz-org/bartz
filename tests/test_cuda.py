@@ -24,9 +24,11 @@
 
 """Test the CUDA kernels of `bartz.mcmcstep` against the jax implementation."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, Literal
+from warnings import catch_warnings, simplefilter
 
 import numpy as np
 import pytest
@@ -35,9 +37,11 @@ from jax import numpy as jnp
 from jaxtyping import Array, Key
 
 from bartz import Bart, SparseConfig
-from bartz._jaxext import get_default_device, split
-from bartz.mcmcstep import CudaReduction, State, step
-from bartz.mcmcstep._cuda import _kernels
+from bartz._jaxext import get_default_device, jaxtyping_disabled, split
+from bartz.bcf import bcf, step_bcf
+from bartz.mcmcstep import State, step
+from bartz.mcmcstep._cuda import _wrappers
+from bartz.mcmcstep._state import parse_cuda_impl
 from bartz.prepcovars import GivenSplitsBinner
 from config.compile_cuda import up_to_date
 from tests.util import assert_allclose, assert_array_equal
@@ -46,6 +50,8 @@ N = 1003
 LARGE_N = 50_021
 P = 8
 NUM_STEPS = 4
+
+CudaImpl = Literal['auto', 'jax', 'kernels']
 
 CASES: dict[str, dict[str, Any]] = dict(
     plain=dict(),
@@ -97,7 +103,7 @@ def make_state(
     data_devices: bool = False,
     init_kw: dict[str, Any] | None = None,
 ) -> State:
-    """Run a short MCMC and return its final state."""
+    """Run a short MCMC without the kernels and return its final state."""
     keys = split(key, 8)
     n -= n % device_count() if data_devices else 0
     x = random.normal(keys.pop(), (P, n))
@@ -135,16 +141,21 @@ def make_state(
         printevery=None,
         pbar=False,
         seed=keys.pop(),
-        init_kw=init_kw or {},
+        init_kw=dict(init_kw or {}, cuda_impl='jax'),
         **kw,
     )
     return bart._mcmc_state
 
 
-def run_steps(key: Key[Array, ''], state: State, config: dict[str, Any]) -> State:
-    """Do `NUM_STEPS` MCMC steps with a modified config."""
+def run_steps(
+    key: Key[Array, ''],
+    state: State,
+    cuda_impl: CudaImpl,
+    step: Callable[[Key[Array, ''], Any], Any] = step,
+) -> State:
+    """Do `NUM_STEPS` MCMC steps with or without the kernels."""
     state = tree.map(jnp.copy, state)
-    state = replace(state, config=replace(state.config, **config))
+    state = replace(state, config=replace(state.config, cuda_impl=cuda_impl))
     for subkey in random.split(key, NUM_STEPS):
         state = step(subkey, state)
     return state
@@ -176,9 +187,8 @@ def test_step_matches_jax(case: str, keys: split) -> None:
     """Check the step with the kernels makes the same moves as the jax one."""
     state = make_state(keys.pop(), **CASES[case])
     key = keys.pop()
-    desired = run_steps(key, state, {})
-    config = dict(resid_reduction_config=CudaReduction())
-    actual = run_steps(key, state, config)
+    desired = run_steps(key, state, 'jax')
+    actual = run_steps(key, state, 'auto')
     assert_same_state(actual, desired)
 
     # check the kernels are used where expected
@@ -194,11 +204,10 @@ def test_vmap_over_data(keys: split) -> None:
     cases: dict = dict(k=3, mixed=(False, True, False), missing=True, error_scale=True)
     states = [make_state(keys.pop(), **cases) for _ in range(3)]
     key = keys.pop()
-    desired = [run_steps(key, state, {}) for state in states]
+    desired = [run_steps(key, state, 'jax') for state in states]
     desired = tree.map(lambda *x: jnp.stack(x), *desired)
     stacked = tree.map(lambda *x: jnp.stack(x), *states)
-    config = dict(resid_reduction_config=CudaReduction())
-    actual = vmap(lambda state: run_steps(key, state, config))(stacked)
+    actual = vmap(lambda state: run_steps(key, state, 'auto'))(stacked)
     assert_same_state(actual, desired)
 
 
@@ -206,10 +215,9 @@ def test_vmap_over_keys(keys: split) -> None:
     """Check the kernels under a vmap that does not batch the state."""
     state = make_state(keys.pop(), chains=3)
     step_keys = keys.pop(2)
-    desired = [run_steps(key, state, {}) for key in step_keys]
+    desired = [run_steps(key, state, 'jax') for key in step_keys]
     desired = tree.map(lambda *x: jnp.stack(x), *desired)
-    config = dict(resid_reduction_config=CudaReduction())
-    actual = vmap(lambda key: run_steps(key, state, config))(step_keys)
+    actual = vmap(lambda key: run_steps(key, state, 'auto'))(step_keys)
     assert_same_state(actual, desired)
 
 
@@ -219,23 +227,82 @@ def test_empty_data(keys: split) -> None:
     kw.update(x_train=jnp.empty((P, 0)), y_train=jnp.empty(0), seed=keys.pop())
     xinfo = jnp.broadcast_to(jnp.arange(10.0), (P, 10))
     kw.update(binner=partial(GivenSplitsBinner, xinfo=xinfo))
-    desired = Bart(**kw)
-    actual = Bart(**kw, init_kw=dict(resid_reduction_config=CudaReduction()))
+    desired = Bart(**kw, init_kw=dict(cuda_impl='jax'))
+    actual = Bart(**kw, init_kw=dict(cuda_impl='auto'))
     assert_array_equal(
         actual._mcmc_state.forest.split_tree, desired._mcmc_state.forest.split_tree
     )
 
 
-def test_not_compiled(keys: split, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check the kernels are not used if they were not compiled."""
-    state = make_state(keys.pop())
-    monkeypatch.setattr(_kernels, 'executor', object())  # missing with old jax
-    monkeypatch.setattr(_kernels, 'PTX_DIR', _kernels.PTX_DIR / 'missing')
-    with pytest.warns(UserWarning, match='without the CUDA kernels'):
-        assert not _kernels.supported(state)
+def test_bcf_matches_jax(keys: split) -> None:
+    """Check the step of `bcf`, which updates two forests, with the kernels."""
+    x = random.normal(keys.pop(), (N, P))
+    z = random.bernoulli(keys.pop(), 0.5, (N,)).astype(jnp.float32)
+    y = jnp.sin(2 * x[:, 0]) + z * x[:, 1] + 0.5 * random.normal(keys.pop(), (N,))
+    kw: dict = dict(num_trees_mu=10, num_trees_tau=5, ndpost=1, nskip=20, num_chains=2)
+    model = bcf(x, y, z, **kw, adaptive_coding=True, seed=keys.pop())
+    state = model._mcmc_state
+    assert state is not None
+    key = keys.pop()
+    desired = run_steps(key, state, 'jax', step_bcf)
+    actual = run_steps(key, state, 'auto', step_bcf)
+    assert_same_state(actual, desired)
 
 
-@pytest.mark.skipif(not _kernels.PTX_DIR.is_dir(), reason='kernels not compiled')
+@pytest.fixture
+def small_state(keys: split) -> State:
+    """Make a state supported by the kernels."""
+    return make_state(keys.pop())
+
+
+def with_cuda_impl(state: State, cuda_impl: CudaImpl) -> State:
+    """Change `StepConfig.cuda_impl`."""
+    return replace(state, config=replace(state.config, cuda_impl=cuda_impl))
+
+
+@pytest.mark.skipif(
+    _wrappers.executor is None or not _wrappers.PTX_DIR.is_dir(),
+    reason='kernels not available',
+)
+def test_cuda_impl(small_state: State) -> None:
+    """Check `cuda_impl` determines whether the kernels are used."""
+    assert not _wrappers.use_kernels(with_cuda_impl(small_state, 'jax'))
+    assert _wrappers.use_kernels(with_cuda_impl(small_state, 'auto'))
+    assert _wrappers.use_kernels(with_cuda_impl(small_state, 'kernels'))
+
+    resid = small_state.resid.astype(jnp.float16)
+    unsupported = replace(small_state, resid=resid)
+    assert not _wrappers.use_kernels(with_cuda_impl(unsupported, 'auto'))
+    with pytest.raises(ValueError, match='do not support `resid` in float16'):
+        _wrappers.use_kernels(with_cuda_impl(unsupported, 'kernels'))
+
+
+def test_invalid_cuda_impl() -> None:
+    """Check `init` refuses unknown values of `cuda_impl`."""
+    match = "cuda_impl='gpu' is not"
+    with pytest.raises(ValueError, match=match), jaxtyping_disabled():
+        parse_cuda_impl('gpu')  # ty: ignore[invalid-argument-type]
+
+
+def test_not_compiled(small_state: State, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check what happens if the kernels were not compiled."""
+    monkeypatch.setattr(_wrappers, 'executor', object())  # missing with old jax
+    monkeypatch.setattr(_wrappers, 'PTX_DIR', _wrappers.PTX_DIR / 'missing')
+    with pytest.raises(ValueError, match='run `make ptx`'):
+        _wrappers.use_kernels(with_cuda_impl(small_state, 'kernels'))
+
+    # warn only if there's a gpu to use them on
+    state = with_cuda_impl(small_state, 'auto')
+    monkeypatch.setattr(_wrappers, 'backends', lambda: {'cuda': None})
+    with pytest.warns(UserWarning, match='run `make ptx`'):
+        assert not _wrappers.use_kernels(state)
+    monkeypatch.setattr(_wrappers, 'backends', dict)
+    with catch_warnings():
+        simplefilter('error')
+        assert not _wrappers.use_kernels(state)
+
+
+@pytest.mark.skipif(not _wrappers.PTX_DIR.is_dir(), reason='kernels not compiled')
 def test_ptx_up_to_date() -> None:
     """Check that installing bartz compiled the current version of the kernels."""
     assert up_to_date()

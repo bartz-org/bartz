@@ -82,7 +82,6 @@ from bartz.mcmcstep._reduction import (
     AutoBatchedReduction,
     AutoOneHotOrPopcountReduction,
     AutoOneHotReduction,
-    CudaReduction,
     ReductionConfig,
 )
 from bartz.npz import serializable
@@ -473,6 +472,9 @@ class StepConfig(Module):
     after the trees in use. If `None`, the size is set based on the number of
     datapoints, and on cpu all the trees are processed at once instead unless
     few are in use."""
+
+    cuda_impl: Literal['auto', 'jax', 'kernels'] = field(static=True)
+    """Whether to use custom CUDA kernels on NVIDIA GPUs, see `init`."""
 
     random_tree_scan: bool = field(static=True)
     """Whether the sequential accept/reject loop over trees in `step` visits
@@ -930,6 +932,17 @@ def parse_sequential_block_size(sequential_block_size: int | None) -> int | None
         return sequential_block_size
 
 
+def parse_cuda_impl(
+    cuda_impl: Literal['auto', 'jax', 'kernels'],
+) -> Literal['auto', 'jax', 'kernels']:
+    """Check `cuda_impl` is one of the options."""
+    if cuda_impl in ('auto', 'jax', 'kernels'):
+        return cuda_impl
+    else:
+        msg = f"{cuda_impl=} is not 'auto', 'jax', or 'kernels'"
+        raise ValueError(msg)
+
+
 def check_equal_blocks(num_trees: int) -> None:
     """Raise if `num_trees` is not a multiple of `PARALLEL_MIN_BLOCKS`, see `init`."""
     if num_trees % PARALLEL_MIN_BLOCKS:
@@ -1004,6 +1017,7 @@ def init(
     sequential_unroll: int | bool = 2,
     sequential_block_size: int | None = None,
     parallel_block_size: int | None = None,
+    cuda_impl: Literal['auto', 'jax', 'kernels'] = 'auto',
     random_tree_scan: bool = False,
     save_ratios: bool = False,
     filter_splitless_vars: int = 0,
@@ -1121,6 +1135,20 @@ def init(
     parallel_block_size
         Computational performance parameter, a divisor of `num_trees`. See
         `StepConfig.parallel_block_size`.
+    cuda_impl
+        How to run the heaviest parts of the MCMC step on NVIDIA GPUs: with
+        custom CUDA kernels (``'kernels'``), which are typically 1.5 to 3 times
+        as fast, or like on other devices (``'jax'``). The default ``'auto'``
+        uses the kernels if possible. The samples are the same up to numerical
+        error.
+
+        The kernels require jax >= 0.12.1, and support up to 4 outcome
+        components, up to 8 tree levels, `X` in uint8, `resid_dtype` float32,
+        `leaf_dtype` and `prec_scale_dtype` float16 or float32. Where they are
+        not supported, ``'kernels'`` raises an error. If the datapoints are
+        sharded across devices, only some of the kernels are used. Do not use
+        them on a GPU shared between processes with NVIDIA's Multi-Process
+        Service (MPS), because they could hang.
     random_tree_scan
         If `True`, run the Gibbs scan over trees in random order (different on
         each MCMC iteration) instead of in fixed order.
@@ -1390,6 +1418,7 @@ def init(
                 parallel_block_size=parse_parallel_block_size(
                     parallel_block_size, num_trees
                 ),
+                cuda_impl=parse_cuda_impl(cuda_impl),
                 random_tree_scan=random_tree_scan,
                 augment=augment,
                 mesh=mesh,
@@ -2367,7 +2396,7 @@ def shard_map_state(
             mesh=mesh,
             in_specs=(key_spec, state_specs),
             out_specs=state_specs,
-            **get_shard_map_patch_kwargs(state.config),
+            **get_shard_map_patch_kwargs(),
         )
         return mapped(key, state)
 
@@ -2441,17 +2470,12 @@ class ShardMapPatchKwargs(TypedDict, total=False):
     check_vma: bool
 
 
-def get_shard_map_patch_kwargs(config: StepConfig) -> ShardMapPatchKwargs:
+def get_shard_map_patch_kwargs() -> ShardMapPatchKwargs:
     # bug: jax 0.8.1-0.8.2: vmap(shard_map(psum)), jax#34249; the
     # jax_disable_vmap_shmap_error config did not work.
 
-    # WORKAROUND(jax<=0.8.2): remove the check on the version when jax > 0.8.2
+    # WORKAROUND(jax<=0.8.2): remove this whole function when jax > 0.8.2
     buggy = ('0.8.1', '0.8.2')
-
-    # jax does not mark the arrays written by PTX kernels as varying across
-    # devices, so it would complain about using them as such
-    has_kernels = isinstance(config.resid_reduction_config, CudaReduction)
-
-    if jax.__version__ in buggy or has_kernels:
+    if jax.__version__ in buggy:
         return {'check_vma': False}
     return {}

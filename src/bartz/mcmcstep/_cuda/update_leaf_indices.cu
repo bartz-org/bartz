@@ -24,7 +24,7 @@
  */
 
 // The update of the leaf indices of the MCMC step, for all the trees in one
-// launch. See `launch_update_leaf_indices` in `_kernels.py`.
+// launch. See `launch_update_leaf_indices` in `_wrappers.py`.
 //
 // For each tree, apply the prune pending from the previous step (right child ->
 // left child), then the proposed grow move (the datapoints of the leaf beyond the

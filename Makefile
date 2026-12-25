@@ -80,7 +80,7 @@ help:
 	@echo '- tests-gpu: like `tests` but on gpu'
 	@echo '- tests-gpu-old: like `tests-old` but on gpu'
 	@echo '- tests-modal: like `tests-gpu` but on a cloud gpu with Modal'
-	@echo "- ptx: compile the CUDA kernels, else done when installing if possible (needs pixi, not a gpu)"
+	@echo "- ptx: compile the CUDA kernels (doesn't need a gpu)"
 	@echo "- docs: build html documentation"
 	@echo "- docs-latest: build html documentation for latest release"
 	@echo "- covreport: build html coverage report"
@@ -393,7 +393,7 @@ check-dist:
 		exit 1; }
 
 # import the package and check the CUDA kernels are in it
-export SMOKE_TEST = from bartz.mcmcstep._cuda._kernels import load_ptx; load_ptx("loop_over_trees", 1, 0)
+export SMOKE_TEST = from bartz.mcmcstep._cuda._wrappers import load_ptx; load_ptx("loop_over_trees", 1, 0)
 
 .PHONY: smoke-test
 smoke-test:

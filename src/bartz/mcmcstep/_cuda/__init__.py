@@ -22,4 +22,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CUDA kernels for the MCMC step."""
+"""CUDA kernels that replace the heaviest parts of the MCMC step on gpu."""
+
+# ruff: noqa: F401
+
+from bartz.mcmcstep._cuda._wrappers import (
+    loop_over_trees,
+    update_leaf_indices_and_related_caches,
+    use_kernels,
+)

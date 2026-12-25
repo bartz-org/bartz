@@ -71,7 +71,6 @@ from bartz.grove import is_leaf_used, node_to_leaf_index, var_histogram
 from bartz.mcmcstep._moves import Moves, propose_moves, split_range
 from bartz.mcmcstep._reduction import (
     AutoOneHotOrPopcountReduction,
-    CudaReduction,
     PopcountReduction,
     ReductionConfig,
 )
@@ -242,14 +241,11 @@ def accept_moves_and_sample_leaves(
     return accept_moves_final_stage(state, moves)
 
 
-def cuda_kernels(config: StepConfig) -> ModuleType | None:
+def cuda_kernels(state: State) -> ModuleType | None:
     """Return the module with the CUDA kernels if they are to be used."""
-    if isinstance(config.resid_reduction_config, CudaReduction):
-        from bartz.mcmcstep._cuda import _kernels  # noqa: PLC0415, circular
+    from bartz.mcmcstep import _cuda  # noqa: PLC0415, circular
 
-        return _kernels
-    else:
-        return None
+    return _cuda if _cuda.use_kernels(state) else None
 
 
 class Counts(Module):
@@ -417,16 +413,16 @@ def accept_moves_parallel_stage(
     # apply the prunes pending from the previous step to the leaf indices,
     # then, where the new move is grow, modify the state like the move was
     # accepted; update the related caches at the leaves involved in the moves
-    kernels = cuda_kernels(state.config)
-    if kernels is not None and kernels.supported(state):
+    kernels = cuda_kernels(state)
+    if kernels is None:
+        updated = update_leaf_indices_and_related_caches(state, moves)
+    else:
         updated = lax.platform_dependent(
             state,
             moves,
             cpu=update_leaf_indices_and_related_caches,
             cuda=kernels.update_leaf_indices_and_related_caches,
         )
-    else:
-        updated = update_leaf_indices_and_related_caches(state, moves)
     state = replace(
         state,
         forest=replace(
@@ -1546,10 +1542,10 @@ def accept_moves_sequential_stage(
     unroll = pso.state.config.sequential_unroll if used_trees is None else True
     block_size = pso.state.config.sequential_block_size
 
-    kernels = cuda_kernels(pso.state.config)
-    if kernels is not None and kernels.loop_supported(pso.state):
-        cuda_loop = kernels.loop_over_trees
-    else:
+    kernels = cuda_kernels(pso.state)
+    if kernels is None or pso.state.config.data_sharded:
+        # with sharded data, the residuals are summed across devices at each
+        # tree, which a kernel can't do
         cuda_loop = partial(
             loop_over_trees,
             unroll=unroll,
@@ -1559,6 +1555,8 @@ def accept_moves_sequential_stage(
             # usual.
             block_size=4 if block_size is None else block_size,
         )
+    else:
+        cuda_loop = kernels.loop_over_trees
 
     # Invoke the loop over trees differently depending on the device type. Both
     # the cpu and cuda branch are traced by jax, but only one is compiled by

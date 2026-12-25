@@ -1,4 +1,4 @@
-# bartz/src/bartz/mcmcstep/_cuda/_kernels.py
+# bartz/src/bartz/mcmcstep/_cuda/_wrappers.py
 #
 # Copyright (c) 2026, The Bartz Contributors
 #
@@ -22,7 +22,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CUDA kernels that replace the heaviest parts of the MCMC step on gpu.
+"""Python wrappers of the CUDA kernels.
+
+To be used from outside, through `bartz.mcmcstep._cuda`:
+
+- `use_kernels` decides whether to use the kernels
+- `update_leaf_indices_and_related_caches` and `loop_over_trees` launch each a
+  kernel, in place of the functions with the same names in `bartz.mcmcstep._step`
 
 The kernels are launched as PTX, compiled from the ``.cu`` files when building the
 package, see ``config/compile_cuda.py``.
@@ -31,15 +37,17 @@ package, see ``config/compile_cuda.py``.
 from collections.abc import Callable, Sequence
 from functools import cache, partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from warnings import warn
 
 import jax
-from jax import eval_shape, lax, vmap
+from jax import eval_shape, lax, tree, vmap
 from jax import numpy as jnp
 from jax.custom_batching import custom_vmap
+from jax.extend.backend import backends
 from jaxtyping import Array, DTypeLike, Float, Float32, Int32, Shaped, UInt8, UInt32
 
+from bartz._jaxext import jit
 from bartz.grove import node_to_leaf_index
 from bartz.mcmcstep import _step
 from bartz.mcmcstep._moves import Moves
@@ -66,42 +74,49 @@ BLOCK_SIZE = 256
 PTX_DIR = Path(__file__).parent / 'ptx'
 
 
-def compiled() -> bool:
-    """Whether the kernels were compiled when installing bartz, warn if not."""
-    if not PTX_DIR.is_dir():
-        warn(
-            'bartz was installed without the CUDA kernels, so they will not be '
-            'used. Install a release of bartz, or see "CUDA kernels" in the '
-            'development docs to compile them.'
-        )
+def use_kernels(state: State) -> bool:
+    """Decide whether to use the kernels, following `StepConfig.cuda_impl`."""
+    if state.config.cuda_impl == 'jax':
         return False
-    else:
+    problem = find_problem(state)
+    if problem is None:
         return True
+    elif state.config.cuda_impl == 'kernels':
+        raise ValueError(problem)
+    else:
+        if problem == NOT_COMPILED and 'cuda' in backends():
+            warn(problem)
+        return False
 
 
-def supported(state: State) -> bool:
-    """Whether the kernels support the model and the version of jax."""
+NOT_COMPILED = 'the CUDA kernels are not compiled, run `make ptx`'
+
+
+def find_problem(state: State) -> str | None:
+    """Return why the kernels can not be used, `None` if they can."""
+    if executor is None:
+        return 'the CUDA kernels need jax 0.12.1 or later'
+    elif not PTX_DIR.is_dir():
+        return NOT_COMPILED
+
     k = 1 if state.resid.ndim == 1 else state.resid.shape[0]
-    return (
-        executor is not None
-        and compiled()
-        and min(state.resid.size, state.X.size, state.forest.leaf_indices.size) > 0
-        and k <= MAX_COMPONENTS
-        and state.resid.dtype == jnp.float32
-        and state.forest.leaf_tree.dtype in (jnp.float16, jnp.float32)
-        and state.forest.leaf_indices.dtype == jnp.uint8
-        and state.X.dtype == jnp.uint8
-        and (
-            state.prec_scale is None
-            or state.prec_scale.dtype in (jnp.float16, jnp.float32)
-        )
+    if k > MAX_COMPONENTS:
+        return f'the CUDA kernels support up to {MAX_COMPONENTS} outcomes, not {k}'
+
+    floats = (jnp.float16, jnp.float32)
+    arrays_dtypes = dict(
+        X=(state.X, (jnp.uint8,)),
+        resid=(state.resid, (jnp.float32,)),
+        prec_scale=(state.prec_scale, floats),
+        leaf_indices=(state.forest.leaf_indices, (jnp.uint8,)),
+        leaf_tree=(state.forest.leaf_tree, floats),
     )
-
-
-def loop_supported(state: State) -> bool:
-    """Whether `loop_over_trees` supports the model and the version of jax."""
-    # with sharded data the loop sums the residuals across devices at each tree
-    return supported(state) and not state.config.data_sharded
+    for name, (array, dtypes) in arrays_dtypes.items():
+        if array is not None and array.dtype not in dtypes:
+            return f'the CUDA kernels do not support `{name}` in {array.dtype}'
+        elif array is not None and array.size == 0:
+            return f'the CUDA kernels do not support empty `{name}`'
+    return None
 
 
 @cache
@@ -165,6 +180,29 @@ def new_output(shape: tuple[int, ...], dtype: DTypeLike) -> jax.Ref:
     return jax.new_ref(jnp.empty(shape, dtype))
 
 
+Outputs = TypeVar('Outputs', bound=tuple[Shaped[Array, '...'], ...])
+
+
+def mark_varying(outputs: Outputs, *inputs: Shaped[Array, '...']) -> Outputs:
+    """Mark the outputs of a kernel as varying across devices like the inputs.
+
+    `jax.shard_map` keeps track of this to check the code, but the kernels lose it.
+    """
+    axes = frozenset[str]().union(*map(varying_axes, inputs))
+    outputs = tree.map(
+        lambda x: lax.pcast(x, tuple(axes - varying_axes(x)), to='varying'), outputs
+    )
+    # If a kernel writes in place on a ref marked as varying, its value looks
+    # marked here, but it is not anymore when jax later removes the refs. The
+    # outputs of a jitted function instead keep the mark.
+    return jit(lambda x: x)(outputs)
+
+
+def varying_axes(x: Shaped[Array, '...']) -> frozenset[str]:
+    """Return the axes of the device mesh along which an array varies."""
+    return jax.typeof(x).manual_axis_type.varying
+
+
 @batch_rows
 def launch_update_leaf_indices(
     leaf_indices: UInt8[Array, '_rows num_trees n'],
@@ -210,7 +248,8 @@ def launch_update_leaf_indices(
     counts = new_output((rows, num_trees, 2), jnp.uint32)
     sums = new_output((rows, num_trees, max(c, 1), 2), jnp.float32)
     launch(out, X, terms, weights, counts, sums, jnp.array(sizes))
-    return out[...], counts[...], sums[...][:, :, :c, :]
+    outputs = out[...], counts[...], sums[...][:, :, :c, :]
+    return mark_varying(outputs, leaf_indices, X, terms, weights)
 
 
 @vmap
@@ -409,7 +448,8 @@ def launch_loop_over_trees(  # noqa: PLR0917, because of `custom_vmap`
     leaf_tree = new_output((rows, num_trees, k, num_leaves), jnp.float32)
     moves = new_output((rows, num_trees, 3), jnp.float32)
     launch(out, *inputs, weights, jnp.array(sizes), leaf_tree, moves)
-    return out[...], leaf_tree[...], moves[...]
+    outputs = out[...], leaf_tree[...], moves[...]
+    return mark_varying(outputs, resid, *inputs, weights)
 
 
 def loop_over_trees(

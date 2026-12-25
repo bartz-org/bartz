@@ -66,7 +66,10 @@ __version__ = {version!r}
 __version_info__ = {version_tuple!r}
 '''
 
-# compile the CUDA kernels
+# Compile the CUDA kernels. Before making a wheel, an sdist, or an editable
+# install, hatchling (the build backend) loads this script, looks for a subclass of
+# `BuildHookInterface`, and calls its method `initialize`. That compiles the
+# kernels, and tells hatchling to package them although git ignores them.
 [tool.hatch.build.hooks.custom]
 path = "config/compile_cuda.py"
 

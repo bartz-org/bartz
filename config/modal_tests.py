@@ -143,6 +143,10 @@ def tests(group: str, args: str, version: str) -> int:
         f'EXTRAS={EXTRAS}',
     )
     env = dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION=version)
+    # Start MPS to let the pytest workers use the GPUs at the same time. Without
+    # it they take turns, and tests that communicate between GPUs get ~20x slower
+    # if two run together.
+    subprocess.run(('nvidia-cuda-mps-control', '-d'), check=True)  # noqa: S607
     # the arguments come from the developer or CI running this
     return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode  # noqa: S603
 

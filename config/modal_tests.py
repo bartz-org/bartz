@@ -44,7 +44,6 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, suppress
-from datetime import datetime
 from functools import cache
 from pathlib import Path
 
@@ -111,11 +110,11 @@ jax_cache = modal.Volume.from_name('bartz-jax-cache', create_if_missing=True, ve
 def last_used(volume: modal.Volume, folder: FileEntry) -> float:
     """Read when the tests last used a cache folder, see `tests/conftest.py`."""
     try:
-        stamp = b''.join(volume.read_file(f'{folder.path}/last-used'))
-    except FileNotFoundError:  # older than the stamp, or just being made
+        (stamp,) = volume.listdir(f'{folder.path}/last-used')
+    except modal.exception.NotFoundError:  # older than the stamp, or just being made
         return folder.mtime
     else:
-        return datetime.fromisoformat(stamp.decode()).timestamp()
+        return stamp.mtime
 
 
 def prune_cache(volume: modal.Volume, max_idle: float) -> None:
@@ -143,6 +142,10 @@ def tests(group: str, args: str, version: str) -> int:
         f'EXTRAS={EXTRAS}',
     )
     env = dict(os.environ, SETUPTOOLS_SCM_PRETEND_VERSION=version)
+    # Start MPS to let the pytest workers use the GPUs at the same time. Without
+    # it they take turns, and tests that communicate between GPUs get ~20x slower
+    # if two run together.
+    subprocess.run(('nvidia-cuda-mps-control', '-d'), check=True)  # noqa: S607
     # the arguments come from the developer or CI running this
     return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode  # noqa: S603
 

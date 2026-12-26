@@ -28,12 +28,13 @@ from collections import namedtuple
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
+from warnings import catch_warnings, simplefilter
 
 import numpy
 import pytest
 from equinox import tree_at
+from jax import ShapeDtypeStruct, eval_shape, random, vmap
 from jax import numpy as jnp
-from jax import random, vmap
 from jax.nn import softmax
 from jax.scipy.special import xlogy
 from jax.scipy.stats import chi2
@@ -71,6 +72,7 @@ from bartz.grove import (
     is_actual_leaf,
     is_leaf_used,
     node_to_leaf_index,
+    points_per_node_distr,
     traverse_forest,
 )
 from bartz.grove._check import check_tree
@@ -104,6 +106,33 @@ def max_lr_test(
     expected = counts.sum() * prob
     statistic = 2 * jnp.sum(xlogy(counts, counts / expected))
     return chi2.sf(statistic, k - 1)
+
+
+def test_large_trace_does_not_warn() -> None:
+    """Check functions that batch over many axes are silent if they can batch enough."""
+    # large enough that batching over chains is not sufficient
+    shape = (2, 2**12, 2**8, 2**5)  # chains, samples, trees, leaves
+    leaf_tree = ShapeDtypeStruct(shape, jnp.float16)
+    heap = ShapeDtypeStruct(shape, jnp.uint8)
+    max_split = ShapeDtypeStruct((10,), jnp.uint8)
+    X = ShapeDtypeStruct((10, 10_000), jnp.uint8)
+
+    with catch_warnings():
+        simplefilter('error')
+        eval_shape(
+            lambda leaf, heap, max_split: check_trace(
+                TreesTrace(leaf_tree=leaf, var_tree=heap, split_tree=heap), max_split
+            ),
+            leaf_tree,
+            heap,
+            max_split,
+        )
+        eval_shape(
+            partial(points_per_node_distr, node_type='leaf', sum_batch_axis=-1),
+            X,
+            heap,
+            heap,
+        )
 
 
 def test_format_tree() -> None:

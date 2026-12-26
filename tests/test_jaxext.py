@@ -24,6 +24,7 @@
 
 """Test bartz._jaxext."""
 
+import math
 import re
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -229,6 +230,28 @@ class TestAutoBatch:
         g = autobatch(f, 100)
         with pytest.warns(UserWarning, match=' > max_io_nbytes = '):
             g(x)
+
+    # an axis of size 1 can't be split, so jax may reuse the shape inference trace
+    @pytest.mark.parametrize('shape', [(1, 1, 4), (1, 4, 4), (4, 1, 4), (4, 4, 4)])
+    @pytest.mark.parametrize('feasible', [True, False])
+    def test_nested_warnings(self, shape: tuple[int, int, int], feasible: bool) -> None:
+        """Check nested `autobatch`es warn iff the final batches are too large."""
+        x = jnp.arange(math.prod(shape)).reshape(shape)
+        max_io_nbytes = 2 * x.itemsize if feasible else 1  # 1 input + 1 output
+
+        def f(x: Shaped[Array, 'n m k']) -> Shaped[Array, 'n m k']:
+            return x
+
+        inner = autobatch(f, max_io_nbytes, 2, 2)
+        middle = autobatch(inner, max_io_nbytes, 1, 1, warn_on_overflow=False)
+        outer = autobatch(middle, max_io_nbytes, 0, 0, warn_on_overflow=False)
+
+        with catch_warnings(record=True) as caught_warnings:
+            simplefilter('always')
+            y = outer(x)
+
+        assert len(caught_warnings) == (0 if feasible else 1)
+        assert_array_equal(y, x)
 
     def test_empty_values(self) -> None:
         """Check that the function works with batchable empty arrays."""

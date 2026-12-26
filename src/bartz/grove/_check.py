@@ -287,6 +287,12 @@ def check_trace(
     batch_ndim = trace.split_tree.ndim - 1
     batched_check_tree = vec_check_tree
     for i in reversed(range(batch_ndim)):
-        batched_check_tree = autobatch(batched_check_tree, max_io_nbytes, i, i)
+        batched_check_tree = autobatch(
+            batched_check_tree,
+            max_io_nbytes,
+            i,
+            i,
+            warn_on_overflow=batched_check_tree is vec_check_tree,  # innermost
+        )
 
     return batched_check_tree(trace.leaf_tree, trace.var_tree, trace.split_tree)

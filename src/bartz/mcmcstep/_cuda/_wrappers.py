@@ -75,16 +75,16 @@ PTX_DIR = Path(__file__).parent / 'ptx'
 
 
 def use_kernels(state: State) -> bool:
-    """Decide whether to use the kernels, following `StepConfig.cuda_impl`."""
-    impl = state.config.cuda_impl
+    """Decide whether to use the kernels, following `StepConfig.use_custom_kernels`."""
+    setting = state.config.use_custom_kernels
     # the kernels are not worth it without a gpu to run them, because `jax.jit`
     # is slower at calling functions that contain them, even if they are not run
-    if impl == 'jax' or (impl == 'auto' and 'cuda' not in backends()):
+    if setting == 'no' or (setting == 'auto' and 'cuda' not in backends()):
         return False
     problem = find_problem(state)
     if problem is None:
         return True
-    elif impl == 'kernels':
+    elif setting == 'always':
         raise ValueError(problem)
     else:
         if problem == NOT_COMPILED:

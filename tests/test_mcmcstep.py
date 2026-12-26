@@ -221,7 +221,7 @@ def _minimal_step_config() -> StepConfig:
         sequential_unroll=1,
         sequential_block_size=1,
         parallel_block_size=None,
-        cuda_impl='jax',
+        use_custom_kernels='no',
         random_tree_scan=False,
         augment=False,
         mesh=None,

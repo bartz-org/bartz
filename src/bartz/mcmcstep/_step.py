@@ -243,7 +243,8 @@ def accept_moves_and_sample_leaves(
 
 def cuda_kernels(state: State) -> ModuleType | None:
     """Return the module with the CUDA kernels if they are to be used."""
-    from bartz.mcmcstep import _cuda  # noqa: PLC0415, circular
+    # not at the top of the file because `_cuda` imports the classes defined here
+    from bartz.mcmcstep import _cuda  # noqa: PLC0415
 
     return _cuda if _cuda.use_kernels(state) else None
 

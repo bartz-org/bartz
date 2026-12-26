@@ -296,14 +296,14 @@ def test_upgrade_used_trees(archive: str, forests: tuple[str, ...]) -> None:
 
 
 @pytest.mark.parametrize('archive', ['bart_v2.npz', 'bcf_v2.npz'])
-def test_upgrade_cuda_impl(archive: str) -> None:
-    """Check the archives older than `StepConfig.cuda_impl` load without CUDA kernels."""
+def test_upgrade_use_custom_kernels(archive: str) -> None:
+    """Check the archives older than the CUDA kernels load with the kernels off."""
     match = ARCHIVE_NAME.fullmatch(archive)
     assert match is not None
     model = MODELS[match['model']].cls.load_npz(ARCHIVE_DIR / archive)
     state = model._mcmc_state
     assert state is not None
-    assert state.config.cuda_impl == 'jax'
+    assert state.config.use_custom_kernels == 'no'
 
 
 @pytest.mark.parametrize(

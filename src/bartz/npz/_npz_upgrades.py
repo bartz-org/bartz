@@ -536,7 +536,7 @@ def upgrade_bartz_0_14(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
 def upgrade_bartz_0_15(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
     """Convert an archive written by bartz 0.15.
 
-    Add `StepConfig.cuda_impl`, set to not use the CUDA kernels.
+    Add `StepConfig.use_custom_kernels`, set to not use the CUDA kernels.
     """
 
     def walk(node: Skeleton) -> Skeleton:
@@ -547,7 +547,7 @@ def upgrade_bartz_0_15(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
         elif node['type'] == 'module':
             fields = {k: walk(v) for k, v in node['fields'].items()}
             if node['cls'] == 'StepConfig':
-                fields = dict(**fields, cuda_impl='jax')
+                fields = dict(**fields, use_custom_kernels='no')
             return module(node['cls'], **fields)
         elif type(node['items']) is dict:
             return dict(node, items={k: walk(v) for k, v in node['items'].items()})

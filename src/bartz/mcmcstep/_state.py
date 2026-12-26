@@ -473,8 +473,19 @@ class StepConfig(Module):
     datapoints, and on cpu all the trees are processed at once instead unless
     few are in use."""
 
-    cuda_impl: Literal['auto', 'jax', 'kernels'] = field(static=True)
-    """Whether to use custom CUDA kernels on NVIDIA GPUs, see `init`."""
+    use_custom_kernels: Literal['auto', 'always', 'no'] = field(static=True)
+    """Whether to use custom CUDA kernels for the heaviest parts of `step` on
+    NVIDIA GPUs, which are typically 1.5 to 3 times as fast as the jax
+    implementation. If ``'auto'``, use them where possible; if ``'always'``,
+    raise an error where they are not supported; if ``'no'``, never use them.
+    The samples are the same up to numerical error.
+
+    The kernels require jax >= 0.12.1, and support up to 4 outcome components,
+    up to 8 tree levels, `State.X` in uint8, `State.resid` in float32,
+    `Forest.leaf_tree` and `State.prec_scale` in float16 or float32. If the
+    datapoints are sharded across devices, only some of the kernels are used.
+    Do not use the kernels on a GPU shared between processes with NVIDIA's
+    Multi-Process Service (MPS), because they could hang."""
 
     random_tree_scan: bool = field(static=True)
     """Whether the sequential accept/reject loop over trees in `step` visits
@@ -932,14 +943,14 @@ def parse_sequential_block_size(sequential_block_size: int | None) -> int | None
         return sequential_block_size
 
 
-def parse_cuda_impl(
-    cuda_impl: Literal['auto', 'jax', 'kernels'],
-) -> Literal['auto', 'jax', 'kernels']:
-    """Check `cuda_impl` is one of the options."""
-    if cuda_impl in ('auto', 'jax', 'kernels'):
-        return cuda_impl
+def parse_use_custom_kernels(
+    use_custom_kernels: Literal['auto', 'always', 'no'],
+) -> Literal['auto', 'always', 'no']:
+    """Check `use_custom_kernels` is one of the options."""
+    if use_custom_kernels in ('auto', 'always', 'no'):
+        return use_custom_kernels
     else:
-        msg = f"{cuda_impl=} is not 'auto', 'jax', or 'kernels'"
+        msg = f"{use_custom_kernels=} is not 'auto', 'always', or 'no'"
         raise ValueError(msg)
 
 
@@ -1017,7 +1028,7 @@ def init(
     sequential_unroll: int | bool = 2,
     sequential_block_size: int | None = None,
     parallel_block_size: int | None = None,
-    cuda_impl: Literal['auto', 'jax', 'kernels'] = 'auto',
+    use_custom_kernels: Literal['auto', 'always', 'no'] = 'auto',
     random_tree_scan: bool = False,
     save_ratios: bool = False,
     filter_splitless_vars: int = 0,
@@ -1135,20 +1146,11 @@ def init(
     parallel_block_size
         Computational performance parameter, a divisor of `num_trees`. See
         `StepConfig.parallel_block_size`.
-    cuda_impl
-        How to run the heaviest parts of the MCMC step on NVIDIA GPUs: with jax
-        like on other devices (``'jax'``), or with custom CUDA kernels
-        (``'kernels'``), which are typically 1.5 to 3 times as fast. The default
-        ``'auto'`` uses the kernels if possible. The samples are the same up to
-        numerical error.
-
-        The kernels require jax >= 0.12.1, and support up to 4 outcome
-        components, up to 8 tree levels, `X` in uint8, `resid_dtype` float32,
-        `leaf_dtype` and `prec_scale_dtype` float16 or float32. Where they are
-        not supported, ``'kernels'`` raises an error. If the datapoints are
-        sharded across devices, only some of the kernels are used. Do not use
-        them on a GPU shared between processes with NVIDIA's Multi-Process
-        Service (MPS), because they could hang.
+    use_custom_kernels
+        Use custom CUDA kernels for speed. They are enabled automatically when
+        available by default (``'auto'``), turn them off (``'no'``) if using
+        NVIDIA's Multi-Process Service (MPS). See
+        `StepConfig.use_custom_kernels`.
     random_tree_scan
         If `True`, run the Gibbs scan over trees in random order (different on
         each MCMC iteration) instead of in fixed order.
@@ -1418,7 +1420,7 @@ def init(
                 parallel_block_size=parse_parallel_block_size(
                     parallel_block_size, num_trees
                 ),
-                cuda_impl=parse_cuda_impl(cuda_impl),
+                use_custom_kernels=parse_use_custom_kernels(use_custom_kernels),
                 random_tree_scan=random_tree_scan,
                 augment=augment,
                 mesh=mesh,

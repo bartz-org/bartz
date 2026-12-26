@@ -58,11 +58,11 @@ struct Sizes {
   int n, rows, trees, leaves, w_rows;
   int blocks_per_row, items_per_block;
   int col_shift;  // log2 of the columns of the histogram
-  int half_leaves, half_weights;  // whether they are stored in half precision
+  int half_weights;  // whether they are stored in half precision
 };
 
 constexpr int KK = K * K;
-constexpr int NUM_UNITS = 3 * K + KK;
+constexpr int NUM_UNITS = 2 * K + KK;
 constexpr int NUM_LEAF_TERMS = KK + 3 * K;
 constexpr int NUM_TREE_SCALARS = 7;
 constexpr int NUM_TREE_TERMS = NUM_TREE_SCALARS + 4 * KK + 3 * K;
@@ -330,14 +330,13 @@ extern "C" __global__ void loop_over_trees(
     // [trees, leaves, NUM_LEAF_TERMS]: term to add to the sum [K], `sample_leaf`
     // factor [K, K] and centered value [K], current value in data units [K]
     const float* leaf_terms,
-    // [NUM_UNITS]: unit of the residuals [K], of the leaves [K], quantum of the
-    // leaves in their unit or 0 to not quantize [K], precision of the error
-    // [K, K], used only if WEIGHTS is 2
+    // [NUM_UNITS]: unit of the residuals [K], of the leaves [K], precision of
+    // the error [K, K], used only if WEIGHTS is 2
     const float* units_rows,
     // [w_rows, n] or [w_rows, K, K, n], in half or single precision
     const void* w_rows,
-    // [trees, K, leaves], output, initially 0, rounded to the storage precision
-    float* leaf_out,
+    // [trees, K, leaves], output, initially 0, in half precision
+    uint16* leaf_out,
     // [trees, 3], output, initially 0: whether the move was accepted, whether
     // to prune, logarithm of the likelihood ratio
     float* move_out,
@@ -364,7 +363,7 @@ extern "C" __global__ void loop_over_trees(
   float* units = sums + LK;                                    // [NUM_UNITS]
   float* nodes = units + NUM_UNITS;  // [4, K]: left, right, parent, parent value
   float* prune = nodes + 4 * K;      // []
-  const float *resid_unit = units, *leaf_unit = units + K, *quantum = units + 2 * K;
+  const float *resid_unit = units, *leaf_unit = units + K;
 
   for (int b = thread; b < LK << s.col_shift; b += threads) histogram[b] = 0.0f;
   for (int b = thread; b < NUM_UNITS; b += threads)
@@ -380,7 +379,7 @@ extern "C" __global__ void loop_over_trees(
       resid,
       Weights(w_rows, s.half_weights, w_row * (WEIGHTS == 2 ? KK : 1) * n),
       delta,
-      units + 3 * K,
+      units + 2 * K,
       resid_unit,
       n,
       chunk == 0 && thread == 0 ? shift : 0,
@@ -493,11 +492,11 @@ extern "C" __global__ void loop_over_trees(
         r[c] = total[b * K + c] * (WEIGHTS == 2 ? 1.0f : resid_unit[c]) + offset[c];
       sample_leaf(factor, centered, r, value);
       for (int c = 0; c < K; ++c) {
-        float v = (merged ? nodes[3 * K + c] : value[c]) / leaf_unit[c];
-        if (quantum[c] > 0.0f) v = rintf(v / quantum[c]) * quantum[c];
-        if (s.half_leaves) v = half_to_float(float_to_half(v));
-        if (chunk == 0) leaf_out[(tree * K + c) * L + b] = v;
-        delta[b * K + c] = (old[c] - leaf_unit[c] * v) * (1.0f / resid_unit[c]);
+        const float v = (merged ? nodes[3 * K + c] : value[c]) / leaf_unit[c];
+        const uint16 half = float_to_half(v);
+        if (chunk == 0) leaf_out[(tree * K + c) * L + b] = half;
+        delta[b * K + c] =
+            (old[c] - leaf_unit[c] * half_to_float(half)) * (1.0f / resid_unit[c]);
       }
     }
     __syncthreads();

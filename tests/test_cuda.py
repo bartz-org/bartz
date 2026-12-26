@@ -39,7 +39,7 @@ from jaxtyping import Array, Key
 from bartz import Bart, SparseConfig
 from bartz._jaxext import get_default_device, jaxtyping_disabled, split
 from bartz.bcf import bcf, step_bcf
-from bartz.mcmcstep import State, step
+from bartz.mcmcstep import Forest, State, step
 from bartz.mcmcstep._cuda import _wrappers
 from bartz.mcmcstep._state import parse_use_custom_kernels
 from bartz.prepcovars import GivenSplitsBinner
@@ -59,7 +59,12 @@ KERNELS_AVAILABLE = _wrappers.executor is not None and _wrappers.PTX_DIR.is_dir(
 # even trace them on cpu.
 KERNELS: UseCustomKernels = 'always' if KERNELS_AVAILABLE else 'auto'
 
-UNSUPPORTED_CASES = {'float16_resid', 'too_many_components'}
+UNSUPPORTED_CASES = {
+    'float16_resid',
+    'float32_leaves',
+    'quantization',
+    'too_many_components',
+}
 
 CASES: dict[str, dict[str, Any]] = dict(
     plain=dict(),
@@ -72,12 +77,9 @@ CASES: dict[str, dict[str, Any]] = dict(
     weights=dict(error_scale=True, chains=2),
     missing=dict(missing=True, error_scale=True),
     used_trees=dict(init_kw=dict(used_trees=17, check_num_trees=False)),
-    float32=dict(
-        error_scale=True, init_kw=dict(leaf_dtype='float32', prec_scale_dtype='float32')
-    ),
-    float16=dict(
-        error_scale=True, init_kw=dict(leaf_dtype='float16', prec_scale_dtype='float16')
-    ),
+    float32_leaves=dict(init_kw=dict(leaf_dtype='float32')),
+    float32_weights=dict(error_scale=True, init_kw=dict(prec_scale_dtype='float32')),
+    float16_weights=dict(error_scale=True, init_kw=dict(prec_scale_dtype='float16')),
     float16_resid=dict(init_kw=dict(resid_dtype='float16')),
     multivariate=dict(k=2),
     multivariate_weights=dict(k=3, missing=True, error_scale=True, chains=2),
@@ -117,6 +119,8 @@ def make_state(
     x = random.normal(keys.pop(), (P, n))
     y = jnp.sin(2 * x[0]) + x[1] * x[2] + 0.5 * random.normal(keys.pop(), (n,))
     kw: dict[str, Any] = {}
+    # the kernels need float16 leaves, which are the default only on gpu
+    init_kw = dict(dict(leaf_dtype='float16'), **(init_kw or {}))
     if k > 1:
         mix = random.normal(keys.pop(), (k, 1))
         y = mix * y + 0.3 * random.normal(keys.pop(), (k, n))
@@ -149,7 +153,7 @@ def make_state(
         printevery=None,
         pbar=False,
         seed=keys.pop(),
-        init_kw=dict(init_kw or {}, use_custom_kernels='no'),
+        init_kw=dict(init_kw, use_custom_kernels='no'),
         **kw,
     )
     return bart._mcmc_state
@@ -244,6 +248,11 @@ def test_empty_data(keys: split) -> None:
     )
 
 
+def half_leaves(forest: Forest) -> Forest:
+    """Convert the leaves to float16."""
+    return replace(forest, leaf_tree=forest.leaf_tree.astype(jnp.float16))
+
+
 def test_bcf_matches_jax(keys: split) -> None:
     """Check the step of `bcf`, which updates two forests, with the kernels."""
     x = random.normal(keys.pop(), (N, P))
@@ -253,6 +262,12 @@ def test_bcf_matches_jax(keys: split) -> None:
     model = bcf(x, y, z, **kw, adaptive_coding=True, seed=keys.pop())
     state = model._mcmc_state
     assert state is not None
+    # the kernels need float16 leaves, that `bcf` does not provide
+    state = replace(
+        state,
+        forest=half_leaves(state.forest),
+        forest_tau=half_leaves(state.forest_tau),
+    )
     key = keys.pop()
     desired = run_steps(key, state, 'no', step_bcf)
     actual = run_steps(key, state, KERNELS, step_bcf)

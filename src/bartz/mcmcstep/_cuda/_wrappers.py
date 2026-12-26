@@ -35,7 +35,7 @@ package, see ``config/compile_cuda.py``.
 """
 
 from collections.abc import Callable, Sequence
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 from typing import Any, TypeVar
 from warnings import warn
@@ -45,7 +45,17 @@ from jax import eval_shape, lax, tree, vmap
 from jax import numpy as jnp
 from jax.custom_batching import custom_vmap
 from jax.extend.backend import backends
-from jaxtyping import Array, DTypeLike, Float, Float32, Int32, Shaped, UInt8, UInt32
+from jaxtyping import (
+    Array,
+    DTypeLike,
+    Float,
+    Float16,
+    Float32,
+    Int32,
+    Shaped,
+    UInt8,
+    UInt32,
+)
 
 from bartz._jaxext import jit
 from bartz.grove import node_to_leaf_index
@@ -101,18 +111,24 @@ def find_problem(state: State) -> str | None:
         return 'the CUDA kernels need jax 0.12.1 or later'
     elif not PTX_DIR.is_dir():
         return NOT_COMPILED
+    else:
+        return find_unsupported(state)
 
+
+def find_unsupported(state: State) -> str | None:
+    """Return what the kernels do not support in the state, if anything."""
     k = 1 if state.resid.ndim == 1 else state.resid.shape[0]
     if k > MAX_COMPONENTS:
         return f'the CUDA kernels support up to {MAX_COMPONENTS} outcomes, not {k}'
+    elif state.config.leaf_quantization is not None:
+        return 'the CUDA kernels do not support `leaf_quantization`'
 
-    floats = (jnp.float16, jnp.float32)
     arrays_dtypes = dict(
         X=(state.X, (jnp.uint8,)),
         resid=(state.resid, (jnp.float32,)),
-        prec_scale=(state.prec_scale, floats),
+        prec_scale=(state.prec_scale, (jnp.float16, jnp.float32)),
         leaf_indices=(state.forest.leaf_indices, (jnp.uint8,)),
-        leaf_tree=(state.forest.leaf_tree, floats),
+        leaf_tree=(state.forest.leaf_tree, (jnp.float16,)),
     )
     for name, (array, dtypes) in arrays_dtypes.items():
         if array is not None and array.dtype not in dtypes:
@@ -389,12 +405,13 @@ def loop_shared_memory(num_leaves: int, k: int) -> tuple[int, int]:
     """
     for column_shift in reversed(range(6)):
         # the histogram, two arrays like its columns, and a few terms
-        num_floats = num_leaves * k * (2**column_shift + 2) + k * k + 7 * k + 1
+        num_floats = num_leaves * k * (2**column_shift + 2) + k * k + 6 * k + 1
         if 4 * num_floats <= MAX_SHARED_BYTES:
             break
     return column_shift, 4 * num_floats
 
 
+@batch_rows
 def launch_loop_over_trees(  # noqa: PLR0917, because of `custom_vmap`
     resid: Float32[Array, '_rows k n'],
     leaf_indices: UInt8[Array, '_rows num_trees n'],
@@ -406,14 +423,12 @@ def launch_loop_over_trees(  # noqa: PLR0917, because of `custom_vmap`
     weights: Float[Array, '_rows 1']
     | Float[Array, '_rows 1 n']
     | Float[Array, '_rows k k n'],
-    *,
-    half_leaves: bool,
 ) -> tuple[
     Float32[Array, 'rows k n'],
-    Float32[Array, 'rows num_trees k max_num_leaves'],
+    Float16[Array, 'rows num_trees k max_num_leaves'],
     Float32[Array, 'rows num_trees 3'],
 ]:
-    """Launch the kernel in ``loop_over_trees.cu``, wrap with `batch_rows`."""
+    """Launch the kernel in ``loop_over_trees.cu``."""
     args = (resid, leaf_indices, order, used_trees, tree_terms, leaf_terms, units)
     w_rows, *_ = weights.shape
     rows = max(w_rows, *(x.shape[0] for x in args))
@@ -426,7 +441,7 @@ def launch_loop_over_trees(  # noqa: PLR0917, because of `custom_vmap`
     column_shift, shared_bytes = loop_shared_memory(num_leaves, k)
     half_weights = weights.dtype == jnp.float16
     sizes = (n, rows, num_trees, num_leaves, w_rows, blocks, block_items)
-    sizes += (column_shift, half_leaves, half_weights)
+    sizes += (column_shift, half_weights)
     scratch_shapes = (
         jax.ShapeDtypeStruct((rows, num_trees, num_leaves, k), jnp.float32),
         jax.ShapeDtypeStruct((rows, num_trees), jnp.int32),
@@ -448,7 +463,7 @@ def launch_loop_over_trees(  # noqa: PLR0917, because of `custom_vmap`
         )
 
     out = jax.new_ref(resid)
-    leaf_tree = new_output((rows, num_trees, k, num_leaves), jnp.float32)
+    leaf_tree = new_output((rows, num_trees, k, num_leaves), jnp.float16)
     moves = new_output((rows, num_trees, 3), jnp.float32)
     launch(out, *inputs, weights, jnp.array(sizes), leaf_tree, moves)
     outputs = out[...], leaf_tree[...], moves[...]
@@ -508,15 +523,7 @@ def loop_over_trees(
         leaf_tree,
     )
 
-    if at.leaf_quantization is None:
-        quantum = jnp.zeros(())
-    else:
-        # see `bartz.mcmcstep._step.accept_move_and_sample_leaves`
-        nmant = jnp.finfo(resid.dtype).nmant
-        quantum = (at.resid_eff_scale / at.leaf_unit) * 2.0 ** (
-            at.leaf_quantization - nmant
-        )
-    units = [jnp.broadcast_to(x, k) for x in (at.resid_unit, at.leaf_unit, quantum)]
+    units = [jnp.broadcast_to(x, k) for x in (at.resid_unit, at.leaf_unit)]
 
     if at.prec_scale is None:
         weights = jnp.empty(1)
@@ -527,9 +534,7 @@ def loop_over_trees(
     if used_trees is None:
         used_trees = jnp.array(num_trees)
 
-    half_leaves = pts.leaf_tree.dtype == jnp.float16
-    launch = batch_rows(partial(launch_loop_over_trees, half_leaves=half_leaves))
-    resid_rows, new_leaf_tree, moves = launch(
+    resid_rows, new_leaf_tree, moves = launch_loop_over_trees(
         resid.reshape(1, k, n),
         at.leaf_indices[None],
         pts.tree_index.astype(jnp.uint32)[None],
@@ -543,8 +548,6 @@ def loop_over_trees(
     return resid_rows.reshape(resid.shape), _step.SeqStageOutPerTree(
         acc=acc.astype(bool),
         to_prune=to_prune.astype(bool),
-        leaf_tree=new_leaf_tree.reshape(pts.leaf_tree.shape).astype(
-            pts.leaf_tree.dtype
-        ),
+        leaf_tree=new_leaf_tree.reshape(pts.leaf_tree.shape),
         log_lk_ratio=log_lk_ratio if at.save_ratios else None,
     )

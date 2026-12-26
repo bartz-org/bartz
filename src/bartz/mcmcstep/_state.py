@@ -482,10 +482,11 @@ class StepConfig(Module):
 
     The kernels require jax >= 0.12.1, and support up to 4 outcome components,
     up to 8 tree levels, `State.X` in uint8, `State.resid` in float32,
-    `Forest.leaf_tree` and `State.prec_scale` in float16 or float32. If the
-    datapoints are sharded across devices, only some of the kernels are used.
-    Do not use the kernels on a GPU shared between processes with NVIDIA's
-    Multi-Process Service (MPS), because they could hang."""
+    `Forest.leaf_tree` in float16, `State.prec_scale` in float16 or float32,
+    and no `leaf_quantization`. If the datapoints are sharded across devices,
+    only some of the kernels are used. Do not use the kernels on a GPU shared
+    between processes with NVIDIA's Multi-Process Service (MPS), because they
+    could hang."""
 
     random_tree_scan: bool = field(static=True)
     """Whether the sequential accept/reject loop over trees in `step` visits

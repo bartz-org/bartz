@@ -35,7 +35,7 @@ Initial setup
     git clone git@github.com:YourGithubUserName/bartz.git
     cd bartz
 
-Install `uv <https://docs.astral.sh/uv/getting-started/installation/>`_ (for example, with `Homebrew <https://brew.sh>`_ do :literal:`brew install uv`). Then run
+Install `uv <https://docs.astral.sh/uv/getting-started/installation/>`_ and `pixi <https://pixi.prefix.dev/latest/#installation>`_ (for example, with `Homebrew <https://brew.sh>`_ do :literal:`brew install uv pixi`). Then run
 
 .. code-block:: shell
 

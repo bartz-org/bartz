@@ -473,6 +473,21 @@ class StepConfig(Module):
     datapoints, and on cpu all the trees are processed at once instead unless
     few are in use."""
 
+    use_custom_kernels: Literal['auto', 'always', 'no'] = field(static=True)
+    """Whether to use custom CUDA kernels for the heaviest parts of `step` on
+    NVIDIA GPUs, which are typically 1.5 to 3 times as fast as the jax
+    implementation. If ``'auto'``, use them where possible; if ``'always'``,
+    raise an error where they are not supported; if ``'no'``, never use them.
+    The samples are the same up to numerical error.
+
+    The kernels require jax >= 0.12.1, and support up to 4 outcome components,
+    up to 8 tree levels, `State.X` in uint8, `State.resid` in float32,
+    `Forest.leaf_tree` in float16, `State.prec_scale` in float16 or float32,
+    and no `leaf_quantization`. If the datapoints are sharded across devices,
+    only some of the kernels are used. Do not use the kernels on a GPU shared
+    between processes with NVIDIA's Multi-Process Service (MPS), because they
+    could hang."""
+
     random_tree_scan: bool = field(static=True)
     """Whether the sequential accept/reject loop over trees in `step` visits
     the trees in a new random order at each step, instead of in storage
@@ -929,6 +944,17 @@ def parse_sequential_block_size(sequential_block_size: int | None) -> int | None
         return sequential_block_size
 
 
+def parse_use_custom_kernels(
+    use_custom_kernels: Literal['auto', 'always', 'no'],
+) -> Literal['auto', 'always', 'no']:
+    """Check `use_custom_kernels` is one of the options."""
+    if use_custom_kernels in ('auto', 'always', 'no'):
+        return use_custom_kernels
+    else:
+        msg = f"{use_custom_kernels=} is not 'auto', 'always', or 'no'"
+        raise ValueError(msg)
+
+
 def check_equal_blocks(num_trees: int) -> None:
     """Raise if `num_trees` is not a multiple of `PARALLEL_MIN_BLOCKS`, see `init`."""
     if num_trees % PARALLEL_MIN_BLOCKS:
@@ -1003,6 +1029,7 @@ def init(
     sequential_unroll: int | bool = 2,
     sequential_block_size: int | None = None,
     parallel_block_size: int | None = None,
+    use_custom_kernels: Literal['auto', 'always', 'no'] = 'auto',
     random_tree_scan: bool = False,
     save_ratios: bool = False,
     filter_splitless_vars: int = 0,
@@ -1120,6 +1147,11 @@ def init(
     parallel_block_size
         Computational performance parameter, a divisor of `num_trees`. See
         `StepConfig.parallel_block_size`.
+    use_custom_kernels
+        Use custom CUDA kernels for speed. They are enabled automatically when
+        available by default (``'auto'``), turn them off (``'no'``) if using
+        NVIDIA's Multi-Process Service (MPS). See
+        `StepConfig.use_custom_kernels`.
     random_tree_scan
         If `True`, run the Gibbs scan over trees in random order (different on
         each MCMC iteration) instead of in fixed order.
@@ -1389,6 +1421,7 @@ def init(
                 parallel_block_size=parse_parallel_block_size(
                     parallel_block_size, num_trees
                 ),
+                use_custom_kernels=parse_use_custom_kernels(use_custom_kernels),
                 random_tree_scan=random_tree_scan,
                 augment=augment,
                 mesh=mesh,

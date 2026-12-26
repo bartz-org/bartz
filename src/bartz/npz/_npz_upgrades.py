@@ -533,6 +533,30 @@ def upgrade_bartz_0_14(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
     return root, old
 
 
+def upgrade_bartz_0_15(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
+    """Convert an archive written by bartz 0.15.
+
+    Add `StepConfig.use_custom_kernels`, set to not use the CUDA kernels.
+    """
+
+    def walk(node: Skeleton) -> Skeleton:
+        if type(node) is list:
+            return [walk(v) for v in node]
+        elif type(node) is not dict or node['type'] == 'array':
+            return node
+        elif node['type'] == 'module':
+            fields = {k: walk(v) for k, v in node['fields'].items()}
+            if node['cls'] == 'StepConfig':
+                fields = dict(**fields, use_custom_kernels='no')
+            return module(node['cls'], **fields)
+        elif type(node['items']) is dict:
+            return dict(node, items={k: walk(v) for k, v in node['items'].items()})
+        else:
+            return dict(node, items=[walk(v) for v in node['items']])
+
+    return walk(root), old
+
+
 # Step k converts format k to k+1. Steps are frozen once released. Use only
 # json/numpy, never bartz classes. Fill new fields with the value that
 # reproduces the old behavior, not the current default; if that is impossible,
@@ -545,4 +569,5 @@ def upgrade_bartz_0_14(root: Skeleton, old: Arrays) -> tuple[Skeleton, Arrays]:
 UPGRADES: tuple[Callable[[Skeleton, Arrays], tuple[Skeleton, Arrays]], ...] = (
     upgrade_bartz_0_13_bcf,
     upgrade_bartz_0_14,
+    upgrade_bartz_0_15,
 )

@@ -65,7 +65,12 @@ from bartz.npz._npz import (
     load_npz,
     save_npz,
 )
-from bartz.npz._npz_upgrades import compress_leaf_indices, upgrade_bartz_0_14, z_test
+from bartz.npz._npz_upgrades import (
+    compress_leaf_indices,
+    upgrade_bartz_0_14,
+    upgrade_bartz_0_15,
+    z_test,
+)
 from bartz.npz._npz_upgrades import compress_leaf_tree as upgrade_compress_leaf_tree
 from bartz.prepcovars import RangeEvenBinner
 from tests.util import assert_array_equal, assert_close_matrices
@@ -290,6 +295,17 @@ def test_upgrade_used_trees(archive: str, forests: tuple[str, ...]) -> None:
     assert state.config.parallel_block_size is None
 
 
+@pytest.mark.parametrize('archive', ['bart_v2.npz', 'bcf_v2.npz'])
+def test_upgrade_use_custom_kernels(archive: str) -> None:
+    """Check the archives older than the CUDA kernels load with the kernels off."""
+    match = ARCHIVE_NAME.fullmatch(archive)
+    assert match is not None
+    model = MODELS[match['model']].cls.load_npz(ARCHIVE_DIR / archive)
+    state = model._mcmc_state
+    assert state is not None
+    assert state.config.use_custom_kernels == 'no'
+
+
 @pytest.mark.parametrize(
     ('archive', 'forests'),
     [
@@ -355,7 +371,8 @@ def test_upgrade_sum_trees_prior_anywhere() -> None:
             traces=[fields['_main_trace']],
         ),
     )
-    obj: Any = decode(*upgrade_bartz_0_14(nested, old), set())
+    upgraded = upgrade_bartz_0_15(*upgrade_bartz_0_14(nested, old))
+    obj: Any = decode(*upgraded, set())
 
     (state,) = obj['states']
     (main,) = obj['traces']

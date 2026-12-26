@@ -93,6 +93,8 @@ image = (
     # `Image.uv_sync` would do this, but its toml parser chokes on pyproject.toml
     .dockerfile_commands(
         f'COPY --from=ghcr.io/astral-sh/uv:{uv_version()} /uv /usr/local/bin/uv',
+        # to compile the CUDA kernels when `uv run` installs bartz
+        'COPY --from=ghcr.io/prefix-dev/pixi:0.87.0 /usr/local/bin/pixi /usr/local/bin/pixi',
         'COPY /pyproject.toml /uv.lock /.python-version /deps/',
         f'RUN uv sync --project=/deps --frozen --no-install-workspace {EXTRAS}',
         context_files={

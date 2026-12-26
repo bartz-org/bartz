@@ -24,11 +24,9 @@
 
 """Pytest configuration."""
 
-import os
 import sys
 from collections import Counter
 from contextlib import nullcontext
-from datetime import UTC, datetime
 from importlib.metadata import version
 from importlib.util import cache_from_source
 from pathlib import Path
@@ -116,12 +114,9 @@ config.update('jax_compilation_cache_dir', str(cache_dir))
 config.update('jax_persistent_cache_min_entry_size_bytes', -1)
 config.update('jax_persistent_cache_min_compile_time_secs', 0)
 
-# timestamp the use of the cache for `prune_cache` in config/modal_tests.py,
-# through a rename so the file is never seen half-written
+# date the use of the cache for `prune_cache` in config/modal_tests.py
 cache_dir.mkdir(parents=True, exist_ok=True)
-partial = cache_dir / f'last-used.{os.getpid()}'
-partial.write_text(datetime.now(UTC).isoformat())
-partial.replace(cache_dir / 'last-used')
+(cache_dir / 'last-used').touch()
 
 _ATTEMPTS: Counter[str] = Counter()
 

@@ -110,7 +110,6 @@ jax_cache = modal.Volume.from_name('bartz-jax-cache', create_if_missing=True, ve
 def last_used(volume: modal.Volume, folder: FileEntry) -> float:
     """Read when the tests last used a cache folder, see `tests/conftest.py`."""
     try:
-        # use its date because its content may be seen half-written
         (stamp,) = volume.listdir(f'{folder.path}/last-used')
     except modal.exception.NotFoundError:  # older than the stamp, or just being made
         return folder.mtime
